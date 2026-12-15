@@ -308,8 +308,33 @@ Write-Output 'applied'
     powershell(script)
 
 
+def resolve_ipv4_hosts(hosts: list[str], *, timeout: float = 3.0) -> set[str]:
+    ips: set[str] = set()
+    lock = threading.Lock()
+
+    def worker(host: str) -> None:
+        try:
+            resolved = {info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET)}
+        except OSError:
+            return
+        with lock:
+            ips.update(resolved)
+
+    threads = [threading.Thread(target=worker, args=(host,), daemon=True) for host in hosts]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(remaining)
+    return ips
+
+
 def config_peer_ips() -> set[str]:
     config = load_config()
+    hosts: list[str] = []
     ips: set[str] = set()
     for peer in config.get("peer", []):
         uri = peer.get("uri", "")
@@ -320,11 +345,9 @@ def config_peer_ips() -> set[str]:
         try:
             ipaddress.IPv4Address(host)
             ips.add(host)
-            continue
         except ValueError:
-            pass
-        for info in socket.getaddrinfo(host, None, socket.AF_INET):
-            ips.add(info[4][0])
+            hosts.append(host)
+    ips.update(resolve_ipv4_hosts(hosts))
     return ips
 
 
@@ -354,6 +377,7 @@ def stun_server_ips() -> set[str]:
     config = load_config()
     hosts = list(DEFAULT_STUN_HOSTNAMES) + list(config.get("stun_servers") or [])
     ips: set[str] = set()
+    names: list[str] = []
     for host in hosts:
         host = host.strip()
         if not host or host.startswith("txt:"):
@@ -363,12 +387,8 @@ def stun_server_ips() -> set[str]:
             ips.add(host)
             continue
         except ValueError:
-            pass
-        try:
-            for info in socket.getaddrinfo(host, None, socket.AF_INET):
-                ips.add(info[4][0])
-        except OSError:
-            continue
+            names.append(host)
+    ips.update(resolve_ipv4_hosts(names))
     return ips
 
 
@@ -414,7 +434,9 @@ def ensure_bypass_routes() -> list[str]:
     gateway = get_physical_default_route()
     if gateway is None:
         raise RuntimeError("找不到物理网卡的默认网关，无法添加出口旁路路由")
-    candidates = config_peer_ips() | public_endpoint_ips_from_logs() | stun_server_ips() | recorded
+    candidates = config_peer_ips() | public_endpoint_ips_from_logs() | recorded
+    if not recorded:
+        candidates |= stun_server_ips()
     existing = existing_host_prefixes(candidates)
     existing_ips = {prefix[: -len("/32")] for prefix in existing if prefix.endswith("/32")}
     to_add = sorted(candidates - existing_ips)
@@ -538,8 +560,15 @@ def apply_exit_network(adapter: dict) -> None:
     if gateway is None:
         raise RuntimeError("找不到物理网卡的默认网关，无法设置出口的 DNS 与 IPv6 配置")
     apply_exit_dns_and_ipv6(gateway, adapter["ifindex"])
-    time.sleep(5.0)
-    ensure_bypass_routes()
+
+    def delayed_bypass_refresh() -> None:
+        time.sleep(5.0)
+        config = load_config()
+        if not config.get("exit_nodes"):
+            return
+        ensure_bypass_routes()
+
+    threading.Thread(target=delayed_bypass_refresh, daemon=True).start()
 
 
 def clear_tun_dns() -> None:
@@ -749,6 +778,8 @@ class App(tk.Tk):
         self.operation_running = False
         self.refresh_in_flight = False
         self.pending_refresh: str | None = None
+        self.route_lock = threading.Lock()
+        self.action_buttons: list[ttk.Widget] = []
         self.exit_map: dict[str, str | None] = {}
         self.node_info: dict | None = None
         self.adapter: dict | None = None
@@ -818,12 +849,13 @@ class App(tk.Tk):
         ttk.Checkbutton(
             row3, text="自动刷新节点列表", variable=self.auto_refresh
         ).pack(side="right")
-        ttk.Checkbutton(
+        self.autostart_checkbutton = ttk.Checkbutton(
             row3,
             text="开机自启（托盘）",
             variable=self.autostart_var,
             command=self.on_toggle_autostart,
-        ).pack(side="right", padx=(0, 12))
+        )
+        self.autostart_checkbutton.pack(side="right", padx=(0, 12))
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 6))
@@ -833,6 +865,16 @@ class App(tk.Tk):
         self._build_exit_tab()
         self._build_config_tab()
         self._build_logs_tab()
+
+        self.action_buttons = [
+            self.start_button,
+            self.stop_button,
+            self.restart_button,
+            self.apply_exit_button,
+            self.apply_local_exit_button,
+            self.save_config_button,
+            self.autostart_checkbutton,
+        ]
 
         status = ttk.Frame(self, padding=(12, 0, 12, 8))
         status.pack(fill="x")
@@ -930,7 +972,10 @@ class App(tk.Tk):
             select_row, textvariable=self.exit_choice, state="readonly", width=42
         )
         self.exit_combo.pack(side="left", padx=(0, 10))
-        ttk.Button(select_row, text="应用出口节点", command=self.apply_exit_node_setting).pack(side="left")
+        self.apply_exit_button = ttk.Button(
+            select_row, text="应用出口节点", command=self.apply_exit_node_setting
+        )
+        self.apply_exit_button.pack(side="left")
 
         ttk.Label(frame, textvariable=self.exit_current_var, foreground="#555555").pack(
             anchor="w", pady=(8, 0)
@@ -952,9 +997,10 @@ class App(tk.Tk):
         ttk.Checkbutton(
             local_row, text="允许其他节点经本机访问互联网", variable=self.local_exit
         ).pack(side="left")
-        ttk.Button(local_row, text="应用本机出口设置", command=self.apply_local_exit_setting).pack(
-            side="left", padx=(12, 0)
+        self.apply_local_exit_button = ttk.Button(
+            local_row, text="应用本机出口设置", command=self.apply_local_exit_setting
         )
+        self.apply_local_exit_button.pack(side="left", padx=(12, 0))
 
     def _build_config_tab(self) -> None:
         frame = ttk.Frame(self.notebook, padding=14)
@@ -997,9 +1043,10 @@ class App(tk.Tk):
         self.listeners_text = tk.Text(frame, width=56, height=3, wrap="none")
         self.listeners_text.grid(row=5, column=1, sticky="ew", pady=(8, 0))
 
-        ttk.Button(frame, text="保存配置并重启服务", command=self.save_config_form).grid(
-            row=6, column=1, sticky="w", pady=(14, 0)
+        self.save_config_button = ttk.Button(
+            frame, text="保存配置并重启服务", command=self.save_config_form
         )
+        self.save_config_button.grid(row=6, column=1, sticky="w", pady=(14, 0))
 
         ttk.Label(
             frame,
@@ -1136,21 +1183,33 @@ class App(tk.Tk):
 
     def _run_action(self, message: str, action, refresh_mode: str = "quick") -> None:
         if self.operation_running:
-            messagebox.showinfo("请稍候", "已有一个操作正在进行，请等待它完成。")
+            self.status_var.set("已有操作正在进行，请等待它完成")
+            if self.tray_icon is not None and self.state() == "withdrawn":
+                self.tray_icon.notify(
+                    "已有操作正在进行，请等待它完成。",
+                    "EasyTier 管理面板",
+                )
             return
         self.operation_running = True
+        self._set_action_buttons(False)
         self.status_var.set(message)
         log_gui_event(f"开始：{message}")
 
         def worker() -> None:
             try:
-                action()
+                with self.route_lock:
+                    action()
             except Exception as exc:
                 self.message_queue.put(("action_error", str(exc)))
                 return
             self.message_queue.put(("action_done", refresh_mode))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _set_action_buttons(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for widget in self.action_buttons:
+            widget.configure(state=state)
 
     # ---------- 刷新 ----------
 
@@ -1180,25 +1239,25 @@ class App(tk.Tk):
     def _sync_routes_on_startup(self) -> None:
         if not is_admin():
             return
-        self.operation_running = True
 
         def worker() -> None:
             try:
-                migrate_legacy_task()
-                config = load_config()
-                exit_nodes = config.get("exit_nodes") or []
-                if exit_nodes and service_state() != "RUNNING":
-                    self.message_queue.put(("sync_done", "服务未运行，跳过出口路由同步"))
-                    return
-                if exit_nodes:
-                    adapter = wait_for_tun(timeout=15.0)
-                    apply_exit_network(adapter)
-                    self.message_queue.put(
-                        ("sync_done", f"已按配置应用出口路由：{exit_nodes[0]}")
-                    )
-                else:
-                    clear_exit_network()
-                    self.message_queue.put(("sync_done", "出口路由与配置一致"))
+                with self.route_lock:
+                    migrate_legacy_task()
+                    config = load_config()
+                    exit_nodes = config.get("exit_nodes") or []
+                    if exit_nodes and service_state() != "RUNNING":
+                        self.message_queue.put(("sync_done", "服务未运行，跳过出口路由同步"))
+                        return
+                    if exit_nodes:
+                        adapter = wait_for_tun(timeout=15.0)
+                        apply_exit_network(adapter)
+                        self.message_queue.put(
+                            ("sync_done", f"已按配置应用出口路由：{exit_nodes[0]}")
+                        )
+                    else:
+                        clear_exit_network()
+                        self.message_queue.put(("sync_done", "出口路由与配置一致"))
             except Exception as exc:
                 self.message_queue.put(("sync_done", f"同步出口路由失败：{exc}"))
 
@@ -1222,18 +1281,19 @@ class App(tk.Tk):
             elif kind == "ip":
                 self.apply_ip_result(payload)
             elif kind == "sync_done":
-                self.operation_running = False
                 self.status_var.set(payload)
                 log_gui_event(payload)
                 self.refresh_async("quick")
             elif kind == "action_error":
                 self.operation_running = False
+                self._set_action_buttons(True)
                 self.status_var.set("操作失败")
                 log_gui_event(f"失败：{payload}")
                 messagebox.showerror("操作失败", payload)
                 self.refresh_async("quick")
             elif kind == "action_done":
                 self.operation_running = False
+                self._set_action_buttons(True)
                 self.status_var.set("完成")
                 log_gui_event("完成")
                 self.refresh_async(payload)
