@@ -98,10 +98,12 @@ class Platform:
         if not pkexec:
             raise RuntimeError("需要 root 权限，请使用 sudo 运行本面板")
         command = [pkexec, "env"]
-        for name in ("DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY"):
+        environment = {"XAUTHORITY": os.environ.get("XAUTHORITY") or str(Path.home() / ".Xauthority")}
+        for name in ("DISPLAY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY"):
             value = os.environ.get(name)
             if value:
-                command.append(f"{name}={value}")
+                environment[name] = value
+        command.extend(f"{name}={value}" for name, value in environment.items())
         command.extend(
             [
                 sys.executable,
