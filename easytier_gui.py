@@ -450,7 +450,7 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
     }
 
 
-def apply_exit_dns_and_ipv6(gateway: dict) -> None:
+def apply_exit_dns_and_ipv6(gateway: dict, tun_ifindex: int) -> None:
     state = load_exit_state()
     alias = gateway["alias"]
     if "network" not in state:
@@ -465,6 +465,8 @@ def apply_exit_dns_and_ipv6(gateway: dict) -> None:
     dns_list = ", ".join(f"'{server}'" for server in PANEL_DNS_SERVERS)
     powershell(
         f"Set-DnsClientServerAddress -InterfaceIndex {gateway['ifindex']} "
+        f"-ServerAddresses @({dns_list}) -ErrorAction Stop; "
+        f"Set-DnsClientServerAddress -InterfaceIndex {int(tun_ifindex)} "
         f"-ServerAddresses @({dns_list}) -ErrorAction Stop; "
         "Clear-DnsClientCache; Write-Output 'ok'"
     )
@@ -509,13 +511,27 @@ def apply_exit_network(adapter: dict) -> None:
     gateway = get_physical_default_route()
     if gateway is None:
         raise RuntimeError("找不到物理网卡的默认网关，无法设置出口的 DNS 与 IPv6 配置")
-    apply_exit_dns_and_ipv6(gateway)
+    apply_exit_dns_and_ipv6(gateway, adapter["ifindex"])
     time.sleep(5.0)
     ensure_bypass_routes()
 
 
+def clear_tun_dns() -> None:
+    try:
+        adapter = get_tun_adapter()
+    except Exception:
+        return
+    if adapter is None:
+        return
+    powershell(
+        f"Set-DnsClientServerAddress -InterfaceIndex {adapter['ifindex']} "
+        "-ResetServerAddresses -ErrorAction SilentlyContinue; Write-Output 'ok'"
+    )
+
+
 def clear_exit_network() -> None:
     clear_exit_routes()
+    clear_tun_dns()
     state = load_exit_state()
     remove_bypass_routes(state.get("bypass", []))
     state["bypass"] = []
