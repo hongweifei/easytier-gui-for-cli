@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import re
 import subprocess
 import sys
@@ -328,6 +329,9 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
     # ---------- 开机自启 ----------
 
     def _pythonw(self) -> Path:
+        venv_pythonw = common.SCRIPT_PATH.parent / ".venv" / "Scripts" / "pythonw.exe"
+        if venv_pythonw.exists():
+            return venv_pythonw
         candidate = Path(sys.executable).with_name("pythonw.exe")
         if not candidate.exists():
             raise FileNotFoundError(f"找不到 pythonw.exe：{candidate}")
@@ -339,7 +343,10 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
         )
         return code == 0
 
-    def _install_task(self) -> None:
+    def _tray_launcher_path(self) -> Path:
+        return self.settings.state_dir / "panel_tray.vbs"
+
+    def _write_tray_launcher(self) -> Path:
         arguments = [
             str(self._pythonw()),
             str(common.SCRIPT_PATH),
@@ -353,6 +360,22 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
             str(self.settings.cli_path),
             "--tray",
         ]
+        command = subprocess.list2cmdline(arguments).replace('"', '""')
+        script = (
+            'Set shell = CreateObject("WScript.Shell")\r\n'
+            f'shell.Run "{command}", 0, False\r\n'
+        )
+        path = self._tray_launcher_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(script, encoding="utf-16")
+        return path
+
+    def _install_task(self) -> None:
+        launcher = self._write_tray_launcher()
+        wscript = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wscript.exe"
+        if not wscript.exists():
+            raise FileNotFoundError(f"找不到 wscript.exe：{wscript}")
+        action = f'"{wscript}" "{launcher}"'
         common.run_command(
             [
                 "schtasks.exe",
@@ -365,7 +388,7 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
                 "/RL",
                 "HIGHEST",
                 "/TR",
-                subprocess.list2cmdline(arguments),
+                action,
             ]
         )
 
@@ -383,6 +406,9 @@ $binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAc
             common.run_command(
                 ["schtasks.exe", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]
             )
+        launcher = self._tray_launcher_path()
+        if launcher.exists():
+            launcher.unlink()
 
     def migrate_legacy(self) -> None:
         if self._task_exists(LEGACY_TASK_NAME):

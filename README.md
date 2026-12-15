@@ -78,7 +78,7 @@ sudo -E .venv/bin/python easytier_gui.py \
 - “退出面板”只结束面板进程，不会停止 EasyTier 服务。
 - 再次双击启动脚本不会打开第二个实例，已运行的实例会提示到托盘中查看。
 - 重启服务、应用出口节点、保存配置等操作需要数秒，执行期间相关按钮暂时禁用，状态栏显示当前步骤；启动时按配置补齐出口设置同样在后台进行。
-- Windows 的“开机自启（托盘）”复选框创建名为 `EasyTier 管理面板` 的登录计划任务，以最高权限运行 `pythonw easytier_gui.py ... --tray`。
+- Windows 的“开机自启（托盘）”复选框创建名为 `EasyTier 管理面板` 的登录计划任务，以最高权限运行状态目录下的 `panel_tray.vbs`，由它用项目 `.venv` 的 `pythonw.exe` 启动 `easytier_gui.py ... --tray`。这样任务命令行不受 `schtasks` 的 261 字符限制，解释器也始终是项目虚拟环境。
 - Linux 的“开机自启（应用出口设置）”复选框创建并启用 `easytier-panel-routes.service`，开机后以 root 执行 `easytier_gui.py ... --apply-exit-routes`，按配置应用出口路由、旁路、DNS 与 IPv6；面板本身不在登录时启动。
 
 ## 界面说明

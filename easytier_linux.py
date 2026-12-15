@@ -351,8 +351,10 @@ class Platform:
         return UNIT_PATH.exists()
 
     def _unit_text(self) -> str:
+        venv_python = common.SCRIPT_PATH.parent / ".venv" / "bin" / "python"
+        interpreter = str(venv_python) if venv_python.exists() else sys.executable
         arguments = [
-            sys.executable,
+            interpreter,
             str(common.SCRIPT_PATH),
             "--apply-exit-routes",
             "--config",
