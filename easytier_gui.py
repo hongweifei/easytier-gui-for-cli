@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -29,8 +30,24 @@ SERVICE_NAME = "EasyTier"
 RPC_PORTAL = "127.0.0.1:15888"
 ROUTE_TASK_NAME = "EasyTier Exit Routes"
 ROUTE_LOG = LOG_DIR / "gui-routes.log"
+GUI_LOG = LOG_DIR / "gui.log"
+EXIT_STATE_PATH = LOG_DIR / "exit-state.json"
+SERVICE_LOG = LOG_DIR / "easytier-svc.out.log"
 IP_CHECK_URL = "http://ip.3322.net"
 EXIT_PREFIXES = ("0.0.0.0/1", "128.0.0.0/1")
+PANEL_DNS_SERVERS = ("8.8.8.8", "1.1.1.1")
+DEFAULT_STUN_HOSTNAMES = (
+    "stun.miwifi.com",
+    "stun.chat.bilibili.com",
+    "stun.hitv.com",
+    "stun.hot-chilli.net",
+    "stun.fitauto.ru",
+    "fwa.lifesizecloud.com",
+    "global.turn.twilio.com",
+    "turn.cloudflare.com",
+    "stun.voip.blackberry.com",
+    "stun.radiojar.com",
+)
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -109,14 +126,27 @@ def restart_service() -> None:
     start_service()
 
 
+def load_exit_state() -> dict:
+    if EXIT_STATE_PATH.exists():
+        return json.loads(EXIT_STATE_PATH.read_text(encoding="utf-8"))
+    return {"bypass": []}
+
+
+def save_exit_state(state: dict) -> None:
+    LOG_DIR.mkdir(exist_ok=True)
+    EXIT_STATE_PATH.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
 def sync_exit_routes() -> None:
     config = load_config()
     exit_nodes = config.get("exit_nodes") or []
     if exit_nodes and service_state() == "RUNNING":
         adapter = wait_for_tun()
-        ensure_exit_routes(adapter["ifindex"])
+        apply_exit_network(adapter)
     elif not exit_nodes:
-        clear_exit_routes()
+        clear_exit_network()
 
 
 def cli_json(*args: str):
@@ -252,6 +282,247 @@ Write-Output 'applied'
     powershell(script)
 
 
+def config_peer_ips() -> set[str]:
+    config = load_config()
+    ips: set[str] = set()
+    for peer in config.get("peer", []):
+        uri = peer.get("uri", "")
+        match = re.match(r"^[a-z0-9]+://([^/:]+)", uri)
+        if not match:
+            continue
+        host = match.group(1)
+        try:
+            ipaddress.IPv4Address(host)
+            ips.add(host)
+            continue
+        except ValueError:
+            pass
+        for info in socket.getaddrinfo(host, None, socket.AF_INET):
+            ips.add(info[4][0])
+    return ips
+
+
+def public_endpoint_ips_from_logs() -> set[str]:
+    if not SERVICE_LOG.exists():
+        return set()
+    with SERVICE_LOG.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - 512 * 1024))
+        text = handle.read().decode("utf-8", errors="replace")
+    ips: set[str] = set()
+    for match in re.finditer(
+        r'remote_addr: Some\(Url \{ url: "[a-z0-9]+://([0-9.]+):\d+"', text
+    ):
+        addr = ipaddress.IPv4Address(match.group(1))
+        if addr.is_global:
+            ips.add(str(addr))
+    for match in re.finditer(r"stun_host=([0-9.]+):\d+", text):
+        addr = ipaddress.IPv4Address(match.group(1))
+        if addr.is_global:
+            ips.add(str(addr))
+    return ips
+
+
+def stun_server_ips() -> set[str]:
+    config = load_config()
+    hosts = list(DEFAULT_STUN_HOSTNAMES) + list(config.get("stun_servers") or [])
+    ips: set[str] = set()
+    for host in hosts:
+        host = host.strip()
+        if not host or host.startswith("txt:"):
+            continue
+        try:
+            ipaddress.IPv4Address(host)
+            ips.add(host)
+            continue
+        except ValueError:
+            pass
+        try:
+            for info in socket.getaddrinfo(host, None, socket.AF_INET):
+                ips.add(info[4][0])
+        except OSError:
+            continue
+    return ips
+
+
+def get_physical_default_route() -> dict | None:
+    script = (
+        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' "
+        "-ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'et_*' "
+        "-and $_.NextHop -ne '0.0.0.0' }); "
+        "if ($routes.Count -eq 0) { 'null' } else { "
+        "$best = $routes | Sort-Object { $_.RouteMetric + "
+        "(Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $_.ifIndex -ErrorAction SilentlyContinue).InterfaceMetric } "
+        "| Select-Object -First 1; "
+        "[pscustomobject]@{ Gateway=$best.NextHop; IfIndex=$best.ifIndex; Alias=$best.InterfaceAlias } "
+        "| ConvertTo-Json -Depth 3 }"
+    )
+    data = powershell_json(script)
+    if data is None:
+        return None
+    return {
+        "gateway": data["Gateway"],
+        "ifindex": int(data["IfIndex"]),
+        "alias": data["Alias"],
+    }
+
+
+def existing_host_prefixes(ips: set[str]) -> set[str]:
+    if not ips:
+        return set()
+    prefixes = ", ".join(f"'{ip}/32'" for ip in sorted(ips))
+    script = (
+        f"$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @({prefixes}) "
+        "-ErrorAction SilentlyContinue); "
+        "if ($routes.Count -eq 0) { '' } else { "
+        "$routes | ForEach-Object { $_.DestinationPrefix } }"
+    )
+    stdout = powershell(script)
+    return {line.strip() for line in stdout.splitlines() if line.strip()}
+
+
+def ensure_bypass_routes() -> list[str]:
+    state = load_exit_state()
+    recorded = set(state.get("bypass", []))
+    gateway = get_physical_default_route()
+    if gateway is None:
+        raise RuntimeError("找不到物理网卡的默认网关，无法添加出口旁路路由")
+    candidates = config_peer_ips() | public_endpoint_ips_from_logs() | stun_server_ips() | recorded
+    existing = existing_host_prefixes(candidates)
+    existing_ips = {prefix[: -len("/32")] for prefix in existing if prefix.endswith("/32")}
+    to_add = sorted(candidates - existing_ips)
+    if to_add:
+        lines = [
+            "New-NetRoute -DestinationPrefix '%s/32' -InterfaceIndex %d -NextHop '%s' "
+            "-RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
+            % (ip, gateway["ifindex"], gateway["gateway"])
+            for ip in to_add
+        ]
+        powershell("\n".join(lines) + "\nWrite-Output 'ok'")
+    state["bypass"] = sorted(recorded | set(to_add))
+    save_exit_state(state)
+    return state["bypass"]
+
+
+def remove_bypass_routes(ips: list[str]) -> None:
+    if not ips:
+        return
+    lines = [
+        "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '%s/32' -ErrorAction SilentlyContinue | "
+        "ForEach-Object { Remove-NetRoute -InputObject $_ -Confirm:$false -ErrorAction Stop }"
+        % ip
+        for ip in sorted(set(ips))
+    ]
+    powershell("\n".join(lines) + "\nWrite-Output 'ok'")
+
+
+def get_adapter_settings(alias: str) -> dict:
+    script = f"""
+$adapter = Get-NetAdapter -Name '{alias}' -ErrorAction Stop
+$guid = $adapter.InterfaceGuid
+$v4 = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.ServerAddresses }})
+$v6 = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.ServerAddresses }})
+$reg4 = Get-ItemProperty "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$guid" -ErrorAction SilentlyContinue
+$reg6 = Get-ItemProperty "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\$guid" -ErrorAction SilentlyContinue
+$binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+[pscustomobject]@{{
+  Alias = $adapter.Name
+  IfIndex = $adapter.ifIndex
+  V4 = @($v4)
+  V6 = @($v6)
+  StaticV4 = [string]$reg4.NameServer
+  StaticV6 = [string]$reg6.NameServer
+  IPv6Enabled = [bool]($binding.Enabled)
+}} | ConvertTo-Json -Depth 4
+"""
+    data = powershell_json(script)
+    if data is None:
+        raise RuntimeError(f"无法读取网卡 {alias} 的设置")
+    return {
+        "Alias": data["Alias"],
+        "IfIndex": int(data["IfIndex"]),
+        "V4": list(data.get("V4") or []),
+        "V6": list(data.get("V6") or []),
+        "StaticV4": data.get("StaticV4") or "",
+        "StaticV6": data.get("StaticV6") or "",
+        "IPv6Enabled": bool(data.get("IPv6Enabled")),
+    }
+
+
+def apply_exit_dns_and_ipv6(gateway: dict) -> None:
+    state = load_exit_state()
+    alias = gateway["alias"]
+    if "network" not in state:
+        state["network"] = get_adapter_settings(alias)
+        save_exit_state(state)
+    original = state["network"]
+    if original.get("IPv6Enabled"):
+        powershell(
+            f"Disable-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction Stop; "
+            "Write-Output 'ok'"
+        )
+    dns_list = ", ".join(f"'{server}'" for server in PANEL_DNS_SERVERS)
+    powershell(
+        f"Set-DnsClientServerAddress -InterfaceIndex {gateway['ifindex']} "
+        f"-ServerAddresses @({dns_list}) -ErrorAction Stop; "
+        "Clear-DnsClientCache; Write-Output 'ok'"
+    )
+
+
+def restore_exit_dns_and_ipv6() -> None:
+    state = load_exit_state()
+    network = state.get("network")
+    if not network:
+        return
+    alias = network["Alias"]
+    ifindex = int(network["IfIndex"])
+    static_v4 = network.get("StaticV4") or ""
+    static_v6 = network.get("StaticV6") or ""
+    if static_v4 or static_v6:
+        parts: list[str] = []
+        for text in (static_v4, static_v6):
+            parts.extend(item for item in re.split(r"[,\s]+", text) if item)
+        addresses = ", ".join(f"'{item}'" for item in parts)
+        script = (
+            f"Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ServerAddresses @({addresses}) "
+            "-ErrorAction Stop; Clear-DnsClientCache; Write-Output 'ok'"
+        )
+    else:
+        script = (
+            f"Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ResetServerAddresses "
+            "-ErrorAction Stop; Clear-DnsClientCache; Write-Output 'ok'"
+        )
+    powershell(script)
+    if network.get("IPv6Enabled"):
+        powershell(
+            f"Enable-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction Stop; "
+            "Write-Output 'ok'"
+        )
+    state.pop("network", None)
+    save_exit_state(state)
+
+
+def apply_exit_network(adapter: dict) -> None:
+    ensure_bypass_routes()
+    ensure_exit_routes(adapter["ifindex"])
+    gateway = get_physical_default_route()
+    if gateway is None:
+        raise RuntimeError("找不到物理网卡的默认网关，无法设置出口的 DNS 与 IPv6 配置")
+    apply_exit_dns_and_ipv6(gateway)
+    time.sleep(5.0)
+    ensure_bypass_routes()
+
+
+def clear_exit_network() -> None:
+    clear_exit_routes()
+    state = load_exit_state()
+    remove_bypass_routes(state.get("bypass", []))
+    state["bypass"] = []
+    save_exit_state(state)
+    restore_exit_dns_and_ipv6()
+
+
 def pythonw_path() -> Path:
     candidate = Path(sys.executable).with_name("pythonw.exe")
     if not candidate.exists():
@@ -312,7 +583,7 @@ def apply_exit_routes_background() -> int:
         if adapter is None:
             time.sleep(2.0)
             continue
-        ensure_exit_routes(adapter["ifindex"])
+        apply_exit_network(adapter)
         log(f"已应用出口路由：{exit_nodes[0]} → {adapter['name']}（ifIndex {adapter['ifindex']}）")
         return 0
     log(f"应用出口路由超时：{last_error}")
@@ -354,16 +625,22 @@ def describe_routes(routes: list[dict], adapter: dict | None) -> str:
 
 def collect_logs_text() -> str:
     lines: list[str] = []
-    for name in ("easytier-svc.out.log", "easytier-svc.err.log"):
+    for name, keep in (("easytier-svc.out.log", 200), ("easytier-svc.err.log", 200), ("gui.log", 100)):
         path = LOG_DIR / name
         if not path.exists():
             continue
         content = path.read_text(encoding="utf-8", errors="replace").splitlines()
         lines.append(f"== {name} ==")
-        for line in content[-200:]:
+        for line in content[-keep:]:
             lines.append(line if len(line) <= 800 else line[:800] + " …")
         lines.append("")
     return "\n".join(lines) if lines else "没有日志文件"
+
+
+def log_gui_event(text: str) -> None:
+    LOG_DIR.mkdir(exist_ok=True)
+    with GUI_LOG.open("a", encoding="utf-8") as handle:
+        handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
 
 
 def gather_snapshot() -> dict:
@@ -563,9 +840,10 @@ class App(tk.Tk):
         ttk.Label(
             frame,
             text=(
-                "选择一台在线节点作为出口，本机全部流量会经它转发到互联网。应用时会写入 exit_nodes、"
-                "重启服务，\n并把 0.0.0.0/1 与 128.0.0.0/1 两条路由指向 EasyTier 虚拟网卡；"
-                "选择“不使用出口节点”会撤销这两条路由。"
+                "选择一台在线节点作为出口，本机全部流量会经它转发到互联网。应用时会写入 exit_nodes、重启服务，\n"
+                "把 0.0.0.0/1 与 128.0.0.0/1 路由指向 EasyTier 虚拟网卡，为隧道自身使用的公网地址添加旁路路由，\n"
+                "并把物理网卡的 DNS 切换为 8.8.8.8 与 1.1.1.1、停用该网卡的 IPv6。"
+                "选择“不使用出口节点”会撤销以上全部改动。"
             ),
             justify="left",
             foreground="#333333",
@@ -707,6 +985,7 @@ class App(tk.Tk):
             return
         self.operation_running = True
         self.status_var.set(message)
+        log_gui_event(f"开始：{message}")
 
         def worker() -> None:
             try:
@@ -757,12 +1036,12 @@ class App(tk.Tk):
                     return
                 if exit_nodes:
                     adapter = wait_for_tun(timeout=15.0)
-                    ensure_exit_routes(adapter["ifindex"])
+                    apply_exit_network(adapter)
                     self.message_queue.put(
                         ("sync_done", f"已按配置应用出口路由：{exit_nodes[0]}")
                     )
                 else:
-                    clear_exit_routes()
+                    clear_exit_network()
                     self.message_queue.put(("sync_done", "出口路由与配置一致"))
             except Exception as exc:
                 self.message_queue.put(("sync_done", f"同步出口路由失败：{exc}"))
@@ -789,14 +1068,17 @@ class App(tk.Tk):
             elif kind == "sync_done":
                 self.operation_running = False
                 self.status_var.set(payload)
+                log_gui_event(payload)
                 self.refresh_async("quick")
             elif kind == "action_error":
                 self.operation_running = False
                 self.status_var.set("操作失败")
+                log_gui_event(f"失败：{payload}")
                 messagebox.showerror("操作失败", payload)
             elif kind == "action_done":
                 self.operation_running = False
                 self.status_var.set("完成")
+                log_gui_event("完成")
                 self.refresh_async(payload)
         self.after(80, self._poll_queue)
 
@@ -855,9 +1137,11 @@ class App(tk.Tk):
                 self.route_var.set(f"出口路由：读取失败（{snap['route_error']}）")
             else:
                 self.adapter = snap.get("adapter")
-                self.route_var.set(
-                    f"出口路由：{describe_routes(snap.get('routes') or [], self.adapter)}"
-                )
+                text = describe_routes(snap.get("routes") or [], self.adapter)
+                bypass = load_exit_state().get("bypass", [])
+                if bypass:
+                    text += f"；旁路地址 {len(bypass)} 个"
+                self.route_var.set(f"出口路由：{text}")
 
         config = snap.get("config")
         if config is not None and mode in ("exit", "full"):
@@ -957,7 +1241,7 @@ class App(tk.Tk):
             return
 
         def action() -> None:
-            clear_exit_routes()
+            clear_exit_network()
             stop_service()
 
         self._run_action("正在停止服务…", action)
@@ -999,15 +1283,15 @@ class App(tk.Tk):
             else:
                 config.pop("exit_nodes", None)
             if exit_ip is None:
-                clear_exit_routes()
+                clear_exit_network()
             if changed:
                 save_config(config)
                 restart_service()
             if exit_ip is not None:
                 adapter = wait_for_tun()
-                ensure_exit_routes(adapter["ifindex"])
+                apply_exit_network(adapter)
             else:
-                clear_exit_routes()
+                clear_exit_network()
             if exit_ip is not None and self.auto_route_task.get():
                 create_route_task()
             else:
@@ -1129,4 +1413,14 @@ def main() -> None:
 if __name__ == "__main__":
     if "--apply-exit-routes" in sys.argv:
         sys.exit(apply_exit_routes_background())
+    if not is_admin():
+        try:
+            relaunch_as_admin()
+        except Exception as exc:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("需要管理员权限", str(exc))
+            root.destroy()
+            sys.exit(1)
+        sys.exit(0)
     main()
