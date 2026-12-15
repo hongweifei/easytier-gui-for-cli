@@ -1,0 +1,1078 @@
+#!/usr/bin/env python3
+"""EasyTier 管理面板：服务控制、节点查看、配置编辑与出口节点设置。"""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+BASE_DIR = Path(__file__).resolve().parent
+BIN_DIR = BASE_DIR / "bin"
+CLI = BIN_DIR / "easytier-cli.exe"
+CONFIG_PATH = BASE_DIR / "config.toml"
+LOG_DIR = BASE_DIR / "logs"
+SERVICE_NAME = "EasyTier"
+RPC_PORTAL = "127.0.0.1:15888"
+ROUTE_TASK_NAME = "EasyTier Exit Routes"
+ROUTE_LOG = LOG_DIR / "gui-routes.log"
+IP_CHECK_URL = "http://ip.3322.net"
+EXIT_PREFIXES = ("0.0.0.0/1", "128.0.0.0/1")
+CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def decode_output(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("gbk", errors="replace")
+
+
+def run_command(args: list[str], *, timeout: float = 20.0, check: bool = True) -> tuple[str, str, int]:
+    proc = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    stdout = decode_output(proc.stdout)
+    stderr = decode_output(proc.stderr)
+    if check and proc.returncode != 0:
+        detail = stderr.strip() or stdout.strip()
+        raise RuntimeError(f"命令执行失败（返回码 {proc.returncode}）：{' '.join(args)}\n{detail}")
+    return stdout, stderr, proc.returncode
+
+
+def powershell(script: str, *, timeout: float = 30.0) -> str:
+    args = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ]
+    stdout, stderr, code = run_command(args, timeout=timeout, check=False)
+    if code != 0:
+        detail = stderr.strip() or stdout.strip()
+        raise RuntimeError(f"PowerShell 执行失败（返回码 {code}）：{detail}")
+    return stdout
+
+
+def powershell_json(script: str, *, timeout: float = 30.0):
+    text = powershell(script, timeout=timeout).strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def service_state() -> str:
+    stdout, _, _ = run_command(["sc.exe", "query", SERVICE_NAME], check=False)
+    match = re.search(r"STATE\s*:\s*\d+\s+(\w+)", stdout)
+    if not match:
+        raise RuntimeError(f"无法读取服务 {SERVICE_NAME} 的状态，请确认服务已经安装")
+    return match.group(1)
+
+
+def wait_service(target: str, *, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if service_state() == target:
+            return
+        time.sleep(0.5)
+    raise TimeoutError(f"等待服务进入 {target} 状态超时")
+
+
+def start_service() -> None:
+    if service_state() == "RUNNING":
+        return
+    run_command(["sc.exe", "start", SERVICE_NAME], check=False)
+    wait_service("RUNNING")
+
+
+def stop_service() -> None:
+    if service_state() == "STOPPED":
+        return
+    run_command(["sc.exe", "stop", SERVICE_NAME], check=False)
+    wait_service("STOPPED")
+
+
+def restart_service() -> None:
+    stop_service()
+    start_service()
+
+
+def sync_exit_routes() -> None:
+    config = load_config()
+    exit_nodes = config.get("exit_nodes") or []
+    if exit_nodes and service_state() == "RUNNING":
+        adapter = wait_for_tun()
+        ensure_exit_routes(adapter["ifindex"])
+    elif not exit_nodes:
+        clear_exit_routes()
+
+
+def cli_json(*args: str):
+    stdout, _, _ = run_command([str(CLI), "-p", RPC_PORTAL, "-o", "json", *args])
+    return json.loads(stdout)
+
+
+def fetch_peers() -> list[dict]:
+    return cli_json("peer", "list")
+
+
+def fetch_node_info() -> dict:
+    return cli_json("node", "info")
+
+
+def load_config() -> dict:
+    return tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise TypeError(f"无法写入 TOML 的值类型：{type(value).__name__}")
+
+
+def dump_toml(config: dict) -> str:
+    lines: list[str] = []
+    for key, value in config.items():
+        if isinstance(value, dict) or (
+            isinstance(value, list) and value and isinstance(value[0], dict)
+        ):
+            continue
+        lines.append(f"{key} = {_toml_value(value)}")
+    for key, value in config.items():
+        if isinstance(value, dict):
+            lines.append("")
+            lines.append(f"[{key}]")
+            for inner_key, inner_value in value.items():
+                lines.append(f"{inner_key} = {_toml_value(inner_value)}")
+        elif isinstance(value, list) and value and isinstance(value[0], dict):
+            for item in value:
+                lines.append("")
+                lines.append(f"[[{key}]]")
+                for inner_key, inner_value in item.items():
+                    lines.append(f"{inner_key} = {_toml_value(inner_value)}")
+    return "\n".join(lines) + "\n"
+
+
+def save_config(config: dict) -> None:
+    CONFIG_PATH.write_text(dump_toml(config), encoding="utf-8")
+
+
+def get_tun_adapter(effective: dict | None = None) -> dict | None:
+    if effective is None:
+        effective = tomllib.loads(fetch_node_info()["config"])
+    dev_name = effective.get("flags", {}).get("dev_name")
+    if not dev_name:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", dev_name):
+        raise RuntimeError(f"虚拟网卡名称不合法：{dev_name}")
+    script = (
+        "$adapter = Get-NetAdapter -Name '%s' -ErrorAction SilentlyContinue; "
+        "if ($null -eq $adapter) { 'null' } else { "
+        "$adapter | Select-Object Name, ifIndex, Status | ConvertTo-Json -Depth 3 }"
+    ) % dev_name
+    data = powershell_json(script)
+    if data is None:
+        return None
+    return {"name": data["Name"], "ifindex": int(data["ifIndex"]), "status": data["Status"]}
+
+
+def wait_for_tun(*, timeout: float = 30.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last_error = "服务尚未提供节点信息"
+    while time.monotonic() < deadline:
+        try:
+            adapter = get_tun_adapter()
+            if adapter is not None:
+                return adapter
+        except Exception as exc:
+            last_error = str(exc)
+        time.sleep(0.5)
+    raise TimeoutError(f"等待 EasyTier 虚拟网卡就绪超时：{last_error}")
+
+
+def get_exit_routes() -> list[dict]:
+    script = (
+        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') "
+        "-ErrorAction SilentlyContinue); "
+        "if ($routes.Count -eq 0) { '[]' } else { "
+        "$routes | ForEach-Object { [pscustomobject]@{ Prefix=$_.DestinationPrefix; IfIndex=$_.ifIndex; "
+        "Alias=$_.InterfaceAlias; Metric=$_.RouteMetric } } | ConvertTo-Json -Depth 3 }"
+    )
+    data = powershell_json(script)
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    return data
+
+
+def clear_exit_routes(adapter_ifindex: int | None = None) -> None:
+    condition = "$_.InterfaceAlias -like 'et_*'"
+    if adapter_ifindex is not None:
+        condition = f"($_.InterfaceAlias -like 'et_*' -or $_.ifIndex -eq {int(adapter_ifindex)})"
+    script = (
+        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') "
+        "-ErrorAction SilentlyContinue | Where-Object { " + condition + " }); "
+        "foreach ($route in $routes) { Remove-NetRoute -InputObject $route -Confirm:$false -ErrorAction Stop }; "
+        "Write-Output $routes.Count"
+    )
+    powershell(script)
+
+
+def ensure_exit_routes(ifindex: int) -> None:
+    script = f"""
+$routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') -ErrorAction SilentlyContinue
+foreach ($route in $routes) {{
+    if ($route.ifIndex -eq {int(ifindex)} -or $route.InterfaceAlias -like 'et_*') {{
+        Remove-NetRoute -InputObject $route -Confirm:$false -ErrorAction Stop
+    }}
+}}
+New-NetRoute -DestinationPrefix '0.0.0.0/1' -InterfaceIndex {int(ifindex)} -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+New-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceIndex {int(ifindex)} -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+Write-Output 'applied'
+"""
+    powershell(script)
+
+
+def pythonw_path() -> Path:
+    candidate = Path(sys.executable).with_name("pythonw.exe")
+    if not candidate.exists():
+        raise FileNotFoundError(f"找不到 pythonw.exe：{candidate}")
+    return candidate
+
+
+def route_task_exists() -> bool:
+    _, _, code = run_command(["schtasks.exe", "/Query", "/TN", ROUTE_TASK_NAME], check=False)
+    return code == 0
+
+
+def create_route_task() -> None:
+    action = f'"{pythonw_path()}" "{Path(__file__).resolve()}" --apply-exit-routes'
+    run_command(
+        [
+            "schtasks.exe",
+            "/Create",
+            "/F",
+            "/TN",
+            ROUTE_TASK_NAME,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/TR",
+            action,
+        ]
+    )
+
+
+def delete_route_task() -> None:
+    if route_task_exists():
+        run_command(["schtasks.exe", "/Delete", "/TN", ROUTE_TASK_NAME, "/F"])
+
+
+def apply_exit_routes_background() -> int:
+    LOG_DIR.mkdir(exist_ok=True)
+
+    def log(text: str) -> None:
+        with ROUTE_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+
+    config = load_config()
+    exit_nodes = config.get("exit_nodes") or []
+    if not exit_nodes:
+        log("配置中没有 exit_nodes，无需应用出口路由")
+        return 0
+    deadline = time.monotonic() + 120.0
+    last_error = "服务尚未就绪"
+    while time.monotonic() < deadline:
+        try:
+            adapter = get_tun_adapter()
+        except Exception as exc:
+            last_error = str(exc)
+            time.sleep(2.0)
+            continue
+        if adapter is None:
+            time.sleep(2.0)
+            continue
+        ensure_exit_routes(adapter["ifindex"])
+        log(f"已应用出口路由：{exit_nodes[0]} → {adapter['name']}（ifIndex {adapter['ifindex']}）")
+        return 0
+    log(f"应用出口路由超时：{last_error}")
+    return 1
+
+
+def is_admin() -> bool:
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def relaunch_as_admin() -> None:
+    script = str(Path(__file__).resolve())
+    params = subprocess.list2cmdline([script, *sys.argv[1:]])
+    code = ctypes.windll.shell32.ShellExecuteW(
+        None, "runas", sys.executable, params, str(BASE_DIR), 1
+    )
+    if code <= 32:
+        raise RuntimeError(f"无法以管理员身份启动面板（错误码 {code}）")
+
+
+def describe_routes(routes: list[dict], adapter: dict | None) -> str:
+    if not routes:
+        return "未设置"
+    if adapter is None:
+        aliases = sorted({str(r["Alias"]) for r in routes})
+        return f"指向 {'、'.join(aliases)}（当前没有可用的 EasyTier 虚拟网卡）"
+    own = adapter["ifindex"] if adapter else None
+    own_alias = adapter["name"] if adapter else None
+    parts: list[str] = []
+    on_own = [r for r in routes if own is not None and int(r["IfIndex"]) == own]
+    on_other = [r for r in routes if own is None or int(r["IfIndex"]) != own]
+    if on_own:
+        parts.append(f"已指向 {own_alias}（{len(on_own)} 条）")
+    if on_other:
+        aliases = sorted({str(r["Alias"]) for r in on_other})
+        parts.append(f"另有路由指向 {'、'.join(aliases)}")
+    return "；".join(parts) if parts else "未指向 EasyTier 虚拟网卡"
+
+
+class App(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("EasyTier 管理面板")
+        self.geometry("940x680")
+        self.minsize(840, 580)
+
+        self.busy = False
+        self.exit_map: dict[str, str | None] = {}
+        self.node_info: dict | None = None
+        self.adapter: dict | None = None
+        self.ip_queue: queue.Queue = queue.Queue()
+        self.auto_refresh = tk.BooleanVar(value=True)
+        self.status_var = tk.StringVar(value="就绪")
+
+        self.service_var = tk.StringVar(value="服务状态：读取中")
+        self.node_var = tk.StringVar(value="节点：读取中")
+        self.admin_var = tk.StringVar(value="")
+        self.network_var = tk.StringVar(value="")
+        self.version_var = tk.StringVar(value="")
+        self.online_var = tk.StringVar(value="")
+        self.exit_var = tk.StringVar(value="")
+        self.local_exit_state_var = tk.StringVar(value="")
+        self.route_var = tk.StringVar(value="")
+        self.ip_result_var = tk.StringVar(value="尚未检测")
+        self.exit_current_var = tk.StringVar(value="")
+        self.exit_choice = tk.StringVar(value="不使用出口节点")
+        self.local_exit = tk.BooleanVar(value=False)
+        self.auto_route_task = tk.BooleanVar(value=False)
+        self.show_secret = tk.BooleanVar(value=False)
+        self.hostname_var = tk.StringVar()
+        self.ipv4_var = tk.StringVar()
+        self.netname_var = tk.StringVar()
+        self.secret_var = tk.StringVar()
+
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.after(100, self.refresh_all)
+        self.after(4000, self._auto_tick)
+        self.after(1000, self._sync_routes_on_startup)
+
+    # ---------- 界面搭建 ----------
+
+    def _build(self) -> None:
+        top = ttk.Frame(self, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+
+        row1 = ttk.Frame(top)
+        row1.pack(fill="x")
+        ttk.Label(row1, textvariable=self.service_var, font="TkHeadingFont").pack(side="left")
+        ttk.Label(row1, textvariable=self.admin_var, foreground="#a15c00").pack(side="right")
+
+        row2 = ttk.Frame(top)
+        row2.pack(fill="x", pady=(4, 0))
+        ttk.Label(row2, textvariable=self.node_var).pack(side="left")
+
+        row3 = ttk.Frame(top)
+        row3.pack(fill="x", pady=(8, 0))
+        self.start_button = ttk.Button(row3, text="启动服务", command=self.on_start)
+        self.stop_button = ttk.Button(row3, text="停止服务", command=self.on_stop)
+        self.restart_button = ttk.Button(row3, text="重启服务", command=self.on_restart)
+        self.refresh_button = ttk.Button(row3, text="刷新", command=self.refresh_all)
+        for button in (self.start_button, self.stop_button, self.restart_button, self.refresh_button):
+            button.pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            row3, text="自动刷新节点列表", variable=self.auto_refresh
+        ).pack(side="right")
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 6))
+
+        self._build_overview_tab()
+        self._build_peers_tab()
+        self._build_exit_tab()
+        self._build_config_tab()
+        self._build_logs_tab()
+
+        status = ttk.Frame(self, padding=(12, 0, 12, 8))
+        status.pack(fill="x")
+        ttk.Label(status, textvariable=self.status_var, anchor="w").pack(fill="x")
+
+    def _build_overview_tab(self) -> None:
+        frame = ttk.Frame(self.notebook, padding=14)
+        self.notebook.add(frame, text="概览")
+
+        for var in (self.network_var, self.version_var, self.online_var, self.exit_var,
+                    self.local_exit_state_var, self.route_var):
+            ttk.Label(frame, textvariable=var).pack(anchor="w", pady=3)
+
+        ttk.Separator(frame).pack(fill="x", pady=10)
+
+        ip_row = ttk.Frame(frame)
+        ip_row.pack(fill="x")
+        ttk.Label(ip_row, text="公网出口地址：").pack(side="left")
+        self.ip_button = ttk.Button(ip_row, text="检测", command=self.check_exit_ip)
+        self.ip_button.pack(side="left", padx=(0, 10))
+        ttk.Label(ip_row, textvariable=self.ip_result_var).pack(side="left")
+
+        ttk.Label(
+            frame,
+            text=(
+                "检测结果取自 http://ip.3322.net。启用出口节点后，这里显示的应当是所选出口节点的地址；\n"
+                "未启用出口节点时，显示的是本机宽带的出口地址。"
+            ),
+            foreground="#555555",
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        ttk.Label(
+            frame,
+            text=(
+                "出口节点的完整含义：把本机全部上网流量经另一台节点转发到互联网。\n"
+                "本机作为出口节点：允许同一网络中的其他节点把它们的流量交给本机转发。"
+            ),
+            foreground="#555555",
+            justify="left",
+        ).pack(anchor="w", pady=(14, 0))
+
+    def _build_peers_tab(self) -> None:
+        frame = ttk.Frame(self.notebook, padding=(10, 10, 10, 6))
+        self.notebook.add(frame, text="节点")
+
+        columns = ("hostname", "ipv4", "latency", "loss", "tunnel", "nat", "version")
+        headings = {
+            "hostname": "主机名",
+            "ipv4": "虚拟地址",
+            "latency": "延迟（毫秒）",
+            "loss": "丢包",
+            "tunnel": "隧道",
+            "nat": "NAT 类型",
+            "version": "版本",
+        }
+        widths = {
+            "hostname": 150,
+            "ipv4": 130,
+            "latency": 90,
+            "loss": 70,
+            "tunnel": 60,
+            "nat": 110,
+            "version": 150,
+        }
+        self.peer_tree = ttk.Treeview(frame, columns=columns, show="headings", height=14)
+        for column in columns:
+            self.peer_tree.heading(column, text=headings[column])
+            self.peer_tree.column(column, width=widths[column], anchor="w")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.peer_tree.yview)
+        self.peer_tree.configure(yscrollcommand=scrollbar.set)
+        self.peer_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+    def _build_exit_tab(self) -> None:
+        frame = ttk.Frame(self.notebook, padding=14)
+        self.notebook.add(frame, text="出口节点")
+
+        ttk.Label(
+            frame,
+            text=(
+                "选择一台在线节点作为出口，本机全部流量会经它转发到互联网。应用时会写入 exit_nodes、"
+                "重启服务，\n并把 0.0.0.0/1 与 128.0.0.0/1 两条路由指向 EasyTier 虚拟网卡；"
+                "选择“不使用出口节点”会撤销这两条路由。"
+            ),
+            justify="left",
+            foreground="#333333",
+        ).pack(anchor="w")
+
+        select_row = ttk.Frame(frame)
+        select_row.pack(fill="x", pady=(14, 0))
+        ttk.Label(select_row, text="出口节点：").pack(side="left")
+        self.exit_combo = ttk.Combobox(
+            select_row, textvariable=self.exit_choice, state="readonly", width=42
+        )
+        self.exit_combo.pack(side="left", padx=(0, 10))
+        ttk.Button(select_row, text="应用出口节点", command=self.apply_exit_node_setting).pack(side="left")
+
+        ttk.Label(frame, textvariable=self.exit_current_var, foreground="#555555").pack(
+            anchor="w", pady=(8, 0)
+        )
+
+        ttk.Checkbutton(
+            frame,
+            text="登录时自动应用出口路由（创建计划任务，开机后无需手动打开面板）",
+            variable=self.auto_route_task,
+        ).pack(anchor="w", pady=(12, 0))
+
+        ttk.Separator(frame).pack(fill="x", pady=16)
+
+        ttk.Label(
+            frame,
+            text=(
+                "本机作为出口节点：勾选后，同一网络中的其他节点可以把本机选为出口，经本机访问互联网。\n"
+                "本机需要能够正常访问互联网，且保持开机在线。"
+            ),
+            justify="left",
+        ).pack(anchor="w")
+
+        local_row = ttk.Frame(frame)
+        local_row.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(
+            local_row, text="允许其他节点经本机访问互联网", variable=self.local_exit
+        ).pack(side="left")
+        ttk.Button(local_row, text="应用本机出口设置", command=self.apply_local_exit_setting).pack(
+            side="left", padx=(12, 0)
+        )
+
+    def _build_config_tab(self) -> None:
+        frame = ttk.Frame(self.notebook, padding=14)
+        self.notebook.add(frame, text="配置")
+        frame.columnconfigure(1, weight=1)
+
+        ttk.Label(frame, text="主机名：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frame, textvariable=self.hostname_var, width=36).grid(
+            row=0, column=1, sticky="w", pady=4
+        )
+
+        ttk.Label(frame, text="虚拟地址（CIDR）：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frame, textvariable=self.ipv4_var, width=36).grid(
+            row=1, column=1, sticky="w", pady=4
+        )
+
+        ttk.Label(frame, text="网络名称：").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frame, textvariable=self.netname_var, width=36).grid(
+            row=2, column=1, sticky="w", pady=4
+        )
+
+        ttk.Label(frame, text="网络密钥：").grid(row=3, column=0, sticky="w", pady=4)
+        secret_row = ttk.Frame(frame)
+        secret_row.grid(row=3, column=1, sticky="w", pady=4)
+        self.secret_entry = ttk.Entry(secret_row, textvariable=self.secret_var, width=36, show="*")
+        self.secret_entry.pack(side="left")
+        ttk.Checkbutton(
+            secret_row, text="显示", variable=self.show_secret, command=self._toggle_secret
+        ).pack(side="left", padx=(8, 0))
+
+        ttk.Label(frame, text="对等节点地址（每行一个）：").grid(
+            row=4, column=0, sticky="nw", pady=(8, 0)
+        )
+        self.peers_text = tk.Text(frame, width=56, height=4, wrap="none")
+        self.peers_text.grid(row=4, column=1, sticky="ew", pady=(8, 0))
+
+        ttk.Label(frame, text="监听地址（每行一个，可留空）：").grid(
+            row=5, column=0, sticky="nw", pady=(8, 0)
+        )
+        self.listeners_text = tk.Text(frame, width=56, height=3, wrap="none")
+        self.listeners_text.grid(row=5, column=1, sticky="ew", pady=(8, 0))
+
+        ttk.Button(frame, text="保存配置并重启服务", command=self.save_config_form).grid(
+            row=6, column=1, sticky="w", pady=(14, 0)
+        )
+
+        ttk.Label(
+            frame,
+            text=f"配置文件路径：{CONFIG_PATH}\n"
+            "保存会重启 EasyTier 服务，网络会短暂中断。出口节点与本机出口设置会保留。",
+            foreground="#555555",
+            justify="left",
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(14, 0))
+
+    def _build_logs_tab(self) -> None:
+        frame = ttk.Frame(self.notebook, padding=(10, 10, 10, 6))
+        self.notebook.add(frame, text="日志")
+
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(fill="x", pady=(0, 6))
+        ttk.Button(toolbar, text="刷新日志", command=self.refresh_logs).pack(side="left")
+        ttk.Label(toolbar, text="来源：logs\\easytier-svc.out.log 与 easytier-svc.err.log").pack(
+            side="left", padx=(10, 0)
+        )
+
+        container = ttk.Frame(frame)
+        container.pack(fill="both", expand=True)
+        self.log_text = tk.Text(container, wrap="none", state="disabled")
+        y_scroll = ttk.Scrollbar(container, orient="vertical", command=self.log_text.yview)
+        x_scroll = ttk.Scrollbar(container, orient="horizontal", command=self.log_text.xview)
+        self.log_text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        y_scroll.pack(side="right", fill="y")
+        x_scroll.pack(side="bottom", fill="x")
+
+    # ---------- 通用交互 ----------
+
+    def _toggle_secret(self) -> None:
+        self.secret_entry.configure(show="" if self.show_secret.get() else "*")
+
+    def require_admin(self) -> bool:
+        if is_admin():
+            return True
+        answer = messagebox.askyesno(
+            "需要管理员权限",
+            "该操作需要管理员权限。\n点击“是”以管理员身份重新启动面板。",
+        )
+        if answer:
+            relaunch_as_admin()
+            self.destroy()
+        return False
+
+    def _run_action(self, message: str, action, on_done=None) -> None:
+        self.busy = True
+        self.status_var.set(message)
+        self.update_idletasks()
+        try:
+            action()
+            if on_done is not None:
+                on_done()
+            self.status_var.set("完成")
+        except Exception as exc:
+            self.status_var.set("操作失败")
+            messagebox.showerror("操作失败", str(exc))
+        finally:
+            self.busy = False
+
+    # ---------- 刷新 ----------
+
+    def refresh_all(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            self.refresh_state()
+            self.refresh_peers()
+            self.refresh_exit_tab()
+            self.refresh_config_form()
+            self.refresh_logs()
+        finally:
+            self.busy = False
+
+    def refresh_quick(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            self.refresh_state()
+            self.refresh_peers()
+        finally:
+            self.busy = False
+
+    def _auto_tick(self) -> None:
+        if self.auto_refresh.get():
+            try:
+                self.refresh_quick()
+            except Exception as exc:
+                self.status_var.set(f"自动刷新失败：{exc}")
+        self.after(5000, self._auto_tick)
+
+    def _sync_routes_on_startup(self) -> None:
+        if not is_admin() or self.busy:
+            return
+        try:
+            config = load_config()
+        except Exception as exc:
+            self.status_var.set(f"读取配置失败：{exc}")
+            return
+        exit_nodes = config.get("exit_nodes") or []
+        if exit_nodes and service_state() != "RUNNING":
+            self.status_var.set("服务未运行，跳过出口路由同步")
+            return
+        self.busy = True
+        try:
+            if exit_nodes:
+                adapter = wait_for_tun(timeout=15.0)
+                ensure_exit_routes(adapter["ifindex"])
+                self.status_var.set(f"已按配置应用出口路由：{exit_nodes[0]}")
+            else:
+                clear_exit_routes()
+        except Exception as exc:
+            self.status_var.set(f"同步出口路由失败：{exc}")
+        finally:
+            self.busy = False
+            self.refresh_state()
+
+    def refresh_state(self) -> None:
+        try:
+            state = service_state()
+        except Exception as exc:
+            self.service_var.set(f"服务状态：{exc}")
+            self.node_var.set("节点：无法读取")
+            return
+        self.service_var.set(f"服务状态：{state}")
+        self.admin_var.set("管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）")
+
+        try:
+            info = fetch_node_info()
+        except Exception as exc:
+            self.node_var.set("节点：服务未就绪")
+            self.network_var.set("")
+            self.version_var.set("")
+            self.online_var.set("")
+            self.exit_var.set("")
+            self.local_exit_state_var.set("")
+            self.route_var.set(f"出口路由：{exc}")
+            return
+
+        self.node_info = info
+        effective = tomllib.loads(info["config"])
+        self.node_var.set(f"节点：{info['hostname']}（{info['ipv4_addr']}）")
+        identity = effective.get("network_identity", {})
+        self.network_var.set(f"网络名称：{identity.get('network_name', '')}")
+        self.version_var.set(f"EasyTier 版本：{info.get('version', '')}")
+
+        try:
+            peers = fetch_peers()
+            online = [p for p in peers if p.get("cost") != "Local"]
+            self.online_var.set(f"在线节点：{len(online)} 个（另含本机）")
+        except Exception as exc:
+            self.online_var.set(f"在线节点：读取失败（{exc}）")
+
+        exit_nodes = effective.get("exit_nodes") or []
+        if exit_nodes:
+            host = ""
+            try:
+                for peer in fetch_peers():
+                    if peer.get("ipv4") == exit_nodes[0]:
+                        host = peer.get("hostname", "")
+                        break
+            except Exception:
+                host = ""
+            label = f"{exit_nodes[0]}"
+            if host:
+                label = f"{host}（{exit_nodes[0]}）"
+            self.exit_var.set(f"当前出口节点：{label}")
+        else:
+            self.exit_var.set("当前出口节点：未启用")
+
+        local_exit_flag = bool(effective.get("flags", {}).get("enable_exit_node", False))
+        self.local_exit_state_var.set(
+            f"本机作为出口节点：{'是' if local_exit_flag else '否'}"
+        )
+
+        try:
+            adapter = get_tun_adapter(effective)
+            self.adapter = adapter
+            routes = get_exit_routes()
+            self.route_var.set(f"出口路由：{describe_routes(routes, adapter)}")
+        except Exception as exc:
+            self.adapter = None
+            self.route_var.set(f"出口路由：读取失败（{exc}）")
+
+    def refresh_peers(self) -> None:
+        for item in self.peer_tree.get_children():
+            self.peer_tree.delete(item)
+        try:
+            peers = fetch_peers()
+        except Exception:
+            return
+        for peer in peers:
+            latency = str(peer.get("lat_ms", "-"))
+            if latency not in ("-", ""):
+                latency = latency.rstrip("ms")
+            self.peer_tree.insert(
+                "",
+                "end",
+                values=(
+                    peer.get("hostname", ""),
+                    peer.get("ipv4", ""),
+                    latency,
+                    peer.get("loss_rate", ""),
+                    peer.get("tunnel_proto", ""),
+                    peer.get("nat_type", ""),
+                    peer.get("version", ""),
+                ),
+            )
+
+    def refresh_exit_tab(self) -> None:
+        try:
+            config = load_config()
+        except Exception as exc:
+            self.exit_current_var.set(f"读取配置失败：{exc}")
+            return
+        exit_nodes = config.get("exit_nodes") or []
+        current = exit_nodes[0] if exit_nodes else None
+        options: dict[str, str | None] = {"不使用出口节点": None}
+        try:
+            peers = fetch_peers()
+        except Exception:
+            peers = []
+        for peer in peers:
+            if peer.get("cost") == "Local" or not peer.get("ipv4"):
+                continue
+            options[f"{peer['hostname']}（{peer['ipv4']}）"] = peer["ipv4"]
+        if current is not None and current not in options.values():
+            options[f"{current}（离线）"] = current
+        self.exit_map = options
+        self.exit_combo["values"] = list(options.keys())
+        selected = "不使用出口节点"
+        for label, ip in options.items():
+            if ip == current:
+                selected = label
+                break
+        self.exit_choice.set(selected)
+
+        self.exit_current_var.set(
+            "当前配置：未启用出口节点" if current is None else f"当前配置：exit_nodes = {current}"
+        )
+        self.local_exit.set(bool(config.get("flags", {}).get("enable_exit_node", False)))
+        self.auto_route_task.set(route_task_exists())
+
+    def refresh_config_form(self) -> None:
+        try:
+            config = load_config()
+        except Exception as exc:
+            self.status_var.set(f"读取配置失败：{exc}")
+            return
+        self.hostname_var.set(config.get("hostname", ""))
+        self.ipv4_var.set(config.get("ipv4", ""))
+        identity = config.get("network_identity", {})
+        self.netname_var.set(identity.get("network_name", ""))
+        self.secret_var.set(identity.get("network_secret", ""))
+        self.peers_text.delete("1.0", "end")
+        self.peers_text.insert("1.0", "\n".join(p.get("uri", "") for p in config.get("peer", [])))
+        self.listeners_text.delete("1.0", "end")
+        self.listeners_text.insert("1.0", "\n".join(config.get("listeners", [])))
+
+    def refresh_logs(self) -> None:
+        lines: list[str] = []
+        for name in ("easytier-svc.out.log", "easytier-svc.err.log"):
+            path = LOG_DIR / name
+            if not path.exists():
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                lines.append(f"== {name} 读取失败：{exc}")
+                continue
+            lines.append(f"== {name} ==")
+            for line in content[-200:]:
+                lines.append(line if len(line) <= 800 else line[:800] + " …")
+            lines.append("")
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.insert("1.0", "\n".join(lines) if lines else "没有日志文件")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    # ---------- 服务控制 ----------
+
+    def on_start(self) -> None:
+        if not self.require_admin():
+            return
+        def action() -> None:
+            start_service()
+            sync_exit_routes()
+
+        self._run_action("正在启动服务…", action, self.refresh_all)
+
+    def on_stop(self) -> None:
+        if not self.require_admin():
+            return
+        def action() -> None:
+            clear_exit_routes()
+            stop_service()
+
+        self._run_action("正在停止服务…", action, self.refresh_all)
+
+    def on_restart(self) -> None:
+        if not self.require_admin():
+            return
+        def action() -> None:
+            restart_service()
+            sync_exit_routes()
+
+        self._run_action("正在重启服务…", action, self.refresh_all)
+
+    # ---------- 出口节点 ----------
+
+    def apply_exit_node_setting(self) -> None:
+        if not self.require_admin():
+            return
+        display = self.exit_choice.get()
+        if display not in self.exit_map:
+            messagebox.showerror("参数错误", "请在下拉框中选择出口节点")
+            return
+        exit_ip = self.exit_map[display]
+        if exit_ip is None:
+            prompt = "将关闭出口节点，恢复本机直连网络。继续吗？"
+        else:
+            prompt = f"将把本机全部上网流量经 {display} 转发到互联网。继续吗？"
+        if not messagebox.askyesno("确认", prompt):
+            return
+
+        def action() -> None:
+            config = load_config()
+            current = config.get("exit_nodes") or []
+            target = [] if exit_ip is None else [exit_ip]
+            changed = current != target
+            if target:
+                config["exit_nodes"] = target
+            else:
+                config.pop("exit_nodes", None)
+            if exit_ip is None:
+                clear_exit_routes()
+            if changed:
+                save_config(config)
+                restart_service()
+            if exit_ip is not None:
+                adapter = wait_for_tun()
+                ensure_exit_routes(adapter["ifindex"])
+            else:
+                clear_exit_routes()
+            if exit_ip is not None and self.auto_route_task.get():
+                create_route_task()
+            else:
+                delete_route_task()
+
+        self._run_action("正在应用出口节点设置…", action, self.refresh_all)
+
+    def apply_local_exit_setting(self) -> None:
+        if not self.require_admin():
+            return
+        enabled = bool(self.local_exit.get())
+        if enabled:
+            prompt = "启用后，同一网络中的其他节点可以选择本机作为出口，经本机访问互联网。继续吗？"
+        else:
+            prompt = "将关闭本机的出口节点能力，其他节点无法再经本机访问互联网。继续吗？"
+        if not messagebox.askyesno("确认", prompt):
+            return
+
+        def action() -> None:
+            config = load_config()
+            flags = config.setdefault("flags", {})
+            current = bool(flags.get("enable_exit_node", False))
+            if current == enabled:
+                return
+            flags["enable_exit_node"] = enabled
+            save_config(config)
+            restart_service()
+            sync_exit_routes()
+
+        self._run_action("正在应用本机出口设置…", action, self.refresh_all)
+
+    # ---------- 配置保存 ----------
+
+    def save_config_form(self) -> None:
+        if not self.require_admin():
+            return
+        hostname = self.hostname_var.get().strip()
+        ipv4 = self.ipv4_var.get().strip()
+        netname = self.netname_var.get().strip()
+        secret = self.secret_var.get().strip()
+        peers_raw = self.peers_text.get("1.0", "end").strip()
+        listeners_raw = self.listeners_text.get("1.0", "end").strip()
+
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", hostname):
+            messagebox.showerror("参数错误", "主机名只能包含英文字母、数字、点、下划线与连字符")
+            return
+        try:
+            ipaddress.IPv4Interface(ipv4)
+        except ValueError as exc:
+            messagebox.showerror("参数错误", f"虚拟地址不是合法的 IPv4 地址或 CIDR：{exc}")
+            return
+        if not netname or not secret:
+            messagebox.showerror("参数错误", "网络名称与网络密钥不能为空")
+            return
+        peers = [line.strip() for line in peers_raw.splitlines() if line.strip()]
+        if not peers:
+            messagebox.showerror("参数错误", "至少需要一个对等节点地址")
+            return
+        uri_pattern = re.compile(r"^[a-z0-9]+://\S+$")
+        for uri in peers:
+            if not uri_pattern.match(uri):
+                messagebox.showerror("参数错误", f"对等节点地址格式不正确：{uri}")
+                return
+        listeners = [line.strip() for line in listeners_raw.splitlines() if line.strip()]
+        for uri in listeners:
+            if not uri_pattern.match(uri):
+                messagebox.showerror("参数错误", f"监听地址格式不正确：{uri}")
+                return
+        if not messagebox.askyesno("保存配置", "保存后 EasyTier 服务会重启，网络会短暂中断。继续吗？"):
+            return
+
+        def action() -> None:
+            config = load_config()
+            config["hostname"] = hostname
+            config["ipv4"] = ipv4
+            config["listeners"] = listeners
+            identity = config.setdefault("network_identity", {})
+            identity["network_name"] = netname
+            identity["network_secret"] = secret
+            config["peer"] = [{"uri": uri} for uri in peers]
+            save_config(config)
+            restart_service()
+            sync_exit_routes()
+
+        self._run_action("正在保存配置并重启服务…", action, self.refresh_all)
+
+    # ---------- 出口检测 ----------
+
+    def check_exit_ip(self) -> None:
+        self.ip_button.configure(state="disabled")
+        self.ip_result_var.set("检测中…")
+
+        def worker() -> None:
+            try:
+                with urllib.request.urlopen(IP_CHECK_URL, timeout=8) as response:
+                    text = response.read().decode("utf-8", errors="replace").strip()
+                if not text:
+                    raise RuntimeError("检测服务返回空内容")
+                self.ip_queue.put((text.split()[0], None))
+            except Exception as exc:
+                self.ip_queue.put((None, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(200, self._poll_ip_queue)
+
+    def _poll_ip_queue(self) -> None:
+        try:
+            ip, error = self.ip_queue.get_nowait()
+        except queue.Empty:
+            self.after(200, self._poll_ip_queue)
+            return
+        self.ip_button.configure(state="normal")
+        if error is not None:
+            self.ip_result_var.set(f"检测失败：{error}")
+        else:
+            self.ip_result_var.set(ip)
+
+
+def main() -> None:
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    if "--apply-exit-routes" in sys.argv:
+        sys.exit(apply_exit_routes_background())
+    main()
