@@ -1,6 +1,6 @@
 # EasyTier 管理面板
 
-为 Windows 上的 EasyTier 节点提供一个 tkinter 图形管理面板。节点、服务与配置仍然由 EasyTier 命令行程序与 Windows 服务管理，本工具负责把它们包装成可直接操作的界面，并常驻系统托盘。
+为 Windows 与 Linux 上的 EasyTier 节点提供一个图形管理面板。节点、服务与配置仍然由 EasyTier 程序与系统服务管理，本工具把它们包装成可直接操作的界面，并常驻系统托盘。
 
 ## 功能
 
@@ -9,40 +9,77 @@
 - 编辑主机名、虚拟地址、网络名称、网络密钥、对等节点地址与监听地址，保存后自动重启服务
 - 设置出口节点：选择一台在线节点作为出口，本机全部流量经它转发；也可以让本机成为出口节点
 - 后台常驻系统托盘，关闭窗口只隐藏到托盘，托盘菜单可直接控制服务与退出面板
-- 可选的开机自启：登录后以管理员权限启动到托盘，并按配置补齐出口节点相关设置
+- 可选的开机自启：Windows 登录后启动到托盘，Linux 开机后按配置应用出口设置
 - 同一时间只运行一个面板实例
 - 检测当前公网出口地址，查看服务日志
 
+## 平台支持
+
+| 平台 | 服务管理 | 出口节点路由 | DNS 与 IPv6 | 开机自启 |
+|---|---|---|---|---|
+| Windows 10/11 | `sc` 服务 | PowerShell `New-NetRoute` | 物理网卡与虚拟网卡都改 DNS，停用物理网卡 IPv6 | 登录计划任务启动到托盘 |
+| Linux | systemd | `iproute2` | `resolvectl`；没有 systemd-resolved 时改写 `/etc/resolv.conf` | systemd oneshot 服务应用出口设置 |
+
+macOS 暂不支持。
+
 ## 环境要求
 
-- Windows 10 或 Windows 11
 - uv，用于创建虚拟环境和管理依赖
-- Python 3.11 及以上（uv 会使用系统中的解释器，找不到时可自行下载）
-- 已安装 EasyTier 的 Windows 版本并注册为名为 `EasyTier` 的服务（WinSW 或安装器均可）
-- EasyTier 目录内存在 `bin\easytier-cli.exe`、`easytier-svc.exe` 与 `config.toml`
+- Python 3.11 及以上，需要 tkinter；Windows 官方安装包默认包含，Debian/Ubuntu 需要安装 `python3-tk`
+- 已安装 EasyTier 并运行在系统服务中
+- Windows：服务名默认 `EasyTier`；EasyTier 目录内有 `bin\easytier-cli.exe`、`easytier-svc.exe` 与 `config.toml`
+- Linux：服务名默认 `easytier`；需要 `iproute2` 与 `systemctl`；桌面托盘需要 X11 会话或系统安装 AppIndicator 支持
 - 在 EasyTier 2.6.4 上完成验证
 
 ## 安装与启动
 
-1. 安装 uv 并把本仓库放到 EasyTier 的安装目录（包含 `easytier-svc.exe` 与 `config.toml` 的那一层，通常为 `C:\Softwares\easytier`）；也可以把仓库放在任意位置。
-2. 在仓库目录执行 `uv sync`，依赖 `pystray`、`pillow` 与 `.venv` 虚拟环境由 uv 创建和记录在 `uv.lock` 中。
-3. 双击 `启动管理面板.bat`，在弹出的用户账户控制窗口中允许管理员权限。`启动管理面板.bat` 在首次发现 `.venv` 不存在时会自动执行 `uv sync`。
-4. 仓库不在 EasyTier 目录时，启动脚本需要带上目录参数：
+通用步骤：安装 uv，然后在仓库目录执行 `uv sync`。依赖 `pystray`、`pillow` 以及 Linux 上的 `python-xlib` 由 uv 记录在 `uv.lock`。
+
+### Windows
+
+1. 把仓库克隆或复制到 EasyTier 的安装目录（包含 `easytier-svc.exe` 与 `config.toml` 的那一层），也可以放在任意位置。
+2. 双击 `启动管理面板.bat`，在用户账户控制窗口允许管理员权限。启动器在首次发现 `.venv` 不存在时会自动执行 `uv sync`。
+3. 仓库不在 EasyTier 目录时，用 `--easytier-dir` 指定目录：
 
 ```bat
 start "" ".venv\Scripts\pythonw.exe" "%~dp0easytier_gui.py" --easytier-dir "C:\Softwares\easytier"
 ```
 
-面板启动后自动读取服务状态、节点列表与配置。
+### Linux
+
+1. 执行 `./启动管理面板.sh`，脚本会用 `sudo -E` 以 root 启动面板，保留桌面环境变量。
+2. 默认读取 `/etc/easytier/config.toml`，命令行程序按 `/opt/easytier/easytier-cli`、`/usr/local/bin/easytier-cli`、`easytier-cli` 的顺序查找，服务名默认 `easytier`。
+3. 路径不同或服务名不同时用参数覆盖：
+
+```bash
+sudo -E .venv/bin/python easytier_gui.py \
+  --config /etc/easytier/config.toml \
+  --cli /opt/easytier/easytier-cli \
+  --service easytier \
+  --state-dir /var/lib/easytier-panel
+```
+
+### 启动参数
+
+| 参数 | 说明 |
+|---|---|
+| `--easytier-dir` | Windows 上 EasyTier 目录；Linux 上用于推导 `config.toml` 与命令行程序位置 |
+| `--config` | 指定 `config.toml` |
+| `--cli` | 指定 `easytier-cli` 可执行文件 |
+| `--service` | 服务名，Windows 默认 `EasyTier`，Linux 默认 `easytier` |
+| `--state-dir` | 面板日志与出口状态目录，Windows 默认 EasyTier 目录下的 `logs`，Linux 默认 `/var/lib/easytier-panel` |
+| `--rpc` | EasyTier RPC 门户，默认 `127.0.0.1:15888` |
+| `--tray` | 启动后直接隐藏到系统托盘 |
 
 ## 后台与托盘
 
-- 点击窗口关闭按钮只把面板隐藏到系统托盘，进程继续在后台运行。
+- 点击窗口关闭按钮只把面板隐藏到系统托盘，进程继续在后台运行；托盘不可用时关闭即退出。
 - 托盘图标左键单击或双击打开面板；右键菜单显示当前服务与出口状态，并可启动、停止、重启 EasyTier 服务或退出面板。
-- “退出面板”只结束面板进程，不会停止 EasyTier 服务；退出后再启动同样会读取现有配置并同步出口设置。
+- “退出面板”只结束面板进程，不会停止 EasyTier 服务。
 - 再次双击启动脚本不会打开第二个实例，已运行的实例会提示到托盘中查看。
-- 重启服务、应用出口节点、保存配置等操作需要数秒，执行期间相关按钮暂时禁用，状态栏显示当前步骤；启动时按配置补齐出口设置同样在后台进行，不会打断查看界面。
-- 顶部“开机自启（托盘）”复选框会创建名为 `EasyTier 管理面板` 的登录计划任务，以最高权限运行 `pythonw easytier_gui.py --easytier-dir <目录> --tray`；取消勾选会删除该任务。任务启动时面板处于隐藏到托盘的状态，并按当前 `config.toml` 补齐出口路由、旁路路由、DNS 与 IPv6 设置。
+- 重启服务、应用出口节点、保存配置等操作需要数秒，执行期间相关按钮暂时禁用，状态栏显示当前步骤；启动时按配置补齐出口设置同样在后台进行。
+- Windows 的“开机自启（托盘）”复选框创建名为 `EasyTier 管理面板` 的登录计划任务，以最高权限运行 `pythonw easytier_gui.py ... --tray`。
+- Linux 的“开机自启（应用出口设置）”复选框创建并启用 `easytier-panel-routes.service`，开机后以 root 执行 `easytier_gui.py ... --apply-exit-routes`，按配置应用出口路由、旁路、DNS 与 IPv6；面板本身不在登录时启动。
 
 ## 界面说明
 
@@ -52,7 +89,7 @@ start "" ".venv\Scripts\pythonw.exe" "%~dp0easytier_gui.py" --easytier-dir "C:\S
 | 节点 | 在线节点列表 |
 | 出口节点 | 选择或关闭出口节点，应用本机出口能力 |
 | 配置 | 编辑 `config.toml` 的常用字段 |
-| 日志 | 最近 200 行服务输出与错误日志 |
+| 日志 | 最近的服务日志与面板日志 |
 
 ## 出口节点
 
@@ -60,19 +97,24 @@ EasyTier 的出口节点需要两部分配合：节点配置里的 `exit_nodes` 
 
 1. 在 `config.toml` 写入 `exit_nodes = ["<出口节点虚拟地址>"]`；
 2. 重启 EasyTier 服务；
-3. 为 EasyTier 自身连接中继、对等节点与 STUN 服务器所用的公网地址添加 `/32` 旁路路由，让隧道流量继续走物理网卡；
-4. 向当前虚拟网卡添加 `0.0.0.0/1` 与 `128.0.0.0/1` 两条路由，使其余 IPv4 流量进入隧道；
-5. 把物理网卡与 EasyTier 虚拟网卡的 DNS 都改为 `8.8.8.8` 与 `1.1.1.1`，并停用物理网卡的 IPv6。
+3. 为 EasyTier 自身连接中继、对等节点与 STUN 服务器所用的公网地址添加旁路路由，让隧道流量继续走物理网卡；
+4. 添加 `0.0.0.0/1` 与 `128.0.0.0/1` 两条路由，使其余 IPv4 流量进入隧道；
+5. 切换 DNS 并处理 IPv6。
 
-第 5 步的原因：出口节点只转发 IPv4，系统原有的 IPv6 默认路由会绕过隧道直连；系统原有 DNS 会返回被污染的境外域名结果。Windows 的 DNS 客户端按配置了 DNS 的网卡选择来源地址，只改物理网卡的 DNS 时查询仍然以物理网卡地址发出，返回的回复无法进入隧道，因此还需要在 EasyTier 虚拟网卡上配置 DNS，让查询从虚拟网卡地址发出并经过隧道。这些改动在关闭出口节点时恢复：物理网卡 DNS 还原为静态配置值或重新交给 DHCP，IPv6 恢复启用。浏览器可能缓存旧域名结果，切换出口后如果个别站点仍打不开，重启浏览器即可。
+第 4、5 步的平台差异：
 
-关闭出口节点时移除两条默认路由与全部旁路路由并恢复网络设置。EasyTier 每次启动生成的虚拟网卡名称与编号都会变化，路由需要在服务重启后重新写入；面板会在保存配置、重启服务与重新打开时按配置补齐路由、旁路与 DNS、IPv6 设置。开启开机自启后，登录时托盘面板会自动完成同样的设置。
+- Windows 用 `New-NetRoute` 写入两条路由；把物理网卡与 EasyTier 虚拟网卡 DNS 改为 `8.8.8.8`、`1.1.1.1`；停用物理网卡的 IPv6。Windows 的 DNS 客户端按配置了 DNS 的网卡选择来源地址，只在物理网卡上配置时查询仍会从物理网卡发出，因此虚拟网卡也要配置 DNS。
+- Linux 用 `ip route replace` 写入两条路由；虚拟网卡在 `resolvectl` 中配置 DNS 与默认路由域 `~.`，没有 systemd-resolved 时改写 `/etc/resolv.conf`；IPv6 添加 `unreachable` 默认路由，让 IPv6 连接快速失败并回落到 IPv4。
 
-让本机作为出口节点时，面板在 `[flags]` 写入 `enable_exit_node = true` 并重启服务。EasyTier 在出口节点上使用自身转发实现 TCP 与 UDP 出口，不需要配置 Windows 路由转发或 NAT，也不需要新增公网端口。
+关闭出口节点时撤销两条默认路由、旁路路由与 DNS、IPv6 改动。EasyTier 每次启动生成的虚拟网卡名称与编号都会变化，路由需要在服务重启后重新写入；面板会在保存配置、重启服务与重新打开时按配置补齐。开启开机自启后，Windows 的托盘面板与 Linux 的开机服务会自动完成同样的设置。
+
+让本机作为出口节点时，面板在 `[flags]` 写入 `enable_exit_node = true` 并重启服务。EasyTier 在出口节点上使用自身转发实现 TCP 与 UDP 出口，不需要配置系统转发或 NAT，也不需要新增公网端口。
 
 ## 注意事项
 
-- 面板只管理本机的 `config.toml` 与名为 `EasyTier` 的服务，修改常用字段时会保留配置文件中的其他字段。
+- 面板只管理本机的 `config.toml` 与 EasyTier 服务，修改常用字段时会保留配置文件中的其他字段。
 - `config.toml` 中包含网络密钥，请勿提交到仓库；仓库的 `.gitignore` 已排除该文件、日志、`bin` 目录与可执行文件。
 - 出口节点的选择取决于目标节点是否开启出口能力，界面只列出带有虚拟地址的在线节点。
-- 出口节点的旁路地址、DNS 与 IPv6 的原始设置保存在 `logs\exit-state.json`；不要在出口节点启用期间删除该文件，否则关闭时无法还原网络设置。
+- 出口节点的旁路地址、DNS 与 IPv6 的原始设置保存在状态目录的 `exit-state.json`；不要在出口节点启用期间删除该文件，否则关闭时无法还原网络设置。
+- Linux 上面板需要 root 权限，`启动管理面板.sh` 使用 `sudo -E` 保留桌面环境；没有终端的图形授权使用 `pkexec`。
+- Linux 托盘的可用性取决于桌面环境：X11 会话可直接使用，Wayland 需要 AppIndicator 支持；托盘不可用时面板退化为普通窗口。

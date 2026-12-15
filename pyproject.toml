@@ -1,12 +1,13 @@
 [project]
 name = "easytier-gui-for-cli"
 version = "0.1.0"
-description = "Windows 上为 EasyTier 命令行节点提供的桌面管理面板"
+description = "Windows 与 Linux 上为 EasyTier 命令行节点提供的桌面管理面板"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pillow>=10.0",
     "pystray>=0.19.5",
+    "python-xlib>=0.33; sys_platform == 'linux'",
 ]
 
 [tool.uv]

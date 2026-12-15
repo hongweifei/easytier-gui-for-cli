@@ -3,15 +3,10 @@
 
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
 import ipaddress
 import json
-import os
 import queue
 import re
-import socket
-import subprocess
 import sys
 import threading
 import time
@@ -19,138 +14,58 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-import tkinter as tk
-from tkinter import messagebox, ttk
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+except ImportError as exc:
+    tk = None
+    messagebox = None
+    ttk = None
+    TK_ERROR: ImportError | None = exc
+else:
+    TK_ERROR = None
 
 try:
-    import pystray
     from PIL import Image
 except ImportError as exc:
-    pystray = None
     Image = None
-    IMPORT_ERROR: ImportError | None = exc
+    PIL_ERROR: ImportError | None = exc
 else:
-    IMPORT_ERROR = None
+    PIL_ERROR = None
 
+from easytier_common import (
+    PANEL_DNS_SERVERS,
+    build_settings,
+    config_peer_ips,
+    describe_routes,
+    fetch_node_info,
+    fetch_peers,
+    load_config,
+    public_endpoint_ips,
+    save_config,
+    stun_server_ips,
+)
 
-def _resolve_base_dir(argv: list[str]) -> Path:
-    for index, arg in enumerate(argv):
-        if arg == "--easytier-dir":
-            if index + 1 >= len(argv):
-                raise SystemExit("--easytier-dir 需要一个目录参数")
-            return Path(argv[index + 1]).resolve()
-    return Path(__file__).resolve().parent
+SETTINGS = build_settings(sys.argv)
+if SETTINGS.platform == "windows":
+    import easytier_win
 
+    PLATFORM = easytier_win.Platform(SETTINGS)
+else:
+    import easytier_linux
 
-BASE_DIR = _resolve_base_dir(sys.argv)
-BIN_DIR = BASE_DIR / "bin"
-CLI = BIN_DIR / "easytier-cli.exe"
-CONFIG_PATH = BASE_DIR / "config.toml"
-LOG_DIR = BASE_DIR / "logs"
+    PLATFORM = easytier_linux.Platform(SETTINGS)
+CONFIG_PATH = SETTINGS.config_path
+LOG_DIR = SETTINGS.state_dir
+GUI_LOG = LOG_DIR / "gui.log"
+EXIT_STATE_PATH = LOG_DIR / "exit-state.json"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ICON_PNG = ASSETS_DIR / "easytier.png"
 ICON_ICO = ASSETS_DIR / "easytier.ico"
-SERVICE_NAME = "EasyTier"
-RPC_PORTAL = "127.0.0.1:15888"
-AUTOSTART_TASK_NAME = "EasyTier 管理面板"
-LEGACY_TASK_NAME = "EasyTier Exit Routes"
-MUTEX_NAME = "Local\\EasyTierPanelMutex"
-MUTEX_HANDLE = None
-GUI_LOG = LOG_DIR / "gui.log"
-EXIT_STATE_PATH = LOG_DIR / "exit-state.json"
-SERVICE_LOG = LOG_DIR / "easytier-svc.out.log"
 IP_CHECK_URL = "http://ip.3322.net"
-EXIT_PREFIXES = ("0.0.0.0/1", "128.0.0.0/1")
-PANEL_DNS_SERVERS = ("8.8.8.8", "1.1.1.1")
-DEFAULT_STUN_HOSTNAMES = (
-    "stun.miwifi.com",
-    "stun.chat.bilibili.com",
-    "stun.hitv.com",
-    "stun.hot-chilli.net",
-    "stun.fitauto.ru",
-    "fwa.lifesizecloud.com",
-    "global.turn.twilio.com",
-    "turn.cloudflare.com",
-    "stun.voip.blackberry.com",
-    "stun.radiojar.com",
-)
-CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
-def decode_output(data: bytes) -> str:
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("gbk", errors="replace")
-
-
-def run_command(args: list[str], *, timeout: float = 20.0, check: bool = True) -> tuple[str, str, int]:
-    proc = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
-    stdout = decode_output(proc.stdout)
-    stderr = decode_output(proc.stderr)
-    if check and proc.returncode != 0:
-        detail = stderr.strip() or stdout.strip()
-        raise RuntimeError(f"命令执行失败（返回码 {proc.returncode}）：{' '.join(args)}\n{detail}")
-    return stdout, stderr, proc.returncode
-
-
-def powershell(script: str, *, timeout: float = 30.0) -> str:
-    args = [
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        script,
-    ]
-    stdout, stderr, code = run_command(args, timeout=timeout, check=False)
-    if code != 0:
-        detail = stderr.strip() or stdout.strip()
-        raise RuntimeError(f"PowerShell 执行失败（返回码 {code}）：{detail}")
-    return stdout
-
-
-def powershell_json(script: str, *, timeout: float = 30.0):
-    text = powershell(script, timeout=timeout).strip()
-    if not text:
-        return None
-    return json.loads(text)
-
-
-def service_state() -> str:
-    stdout, _, _ = run_command(["sc.exe", "query", SERVICE_NAME], check=False)
-    match = re.search(r"STATE\s*:\s*\d+\s+(\w+)", stdout)
-    if not match:
-        raise RuntimeError(f"无法读取服务 {SERVICE_NAME} 的状态，请确认服务已经安装")
-    return match.group(1)
-
-
-def wait_service(target: str, *, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if service_state() == target:
-            return
-        time.sleep(0.5)
-    raise TimeoutError(f"等待服务进入 {target} 状态超时")
-
-
-def start_service() -> None:
-    if service_state() == "RUNNING":
-        return
-    run_command(["sc.exe", "start", SERVICE_NAME], check=False)
-    wait_service("RUNNING")
-
-
-def stop_service() -> None:
-    if service_state() == "STOPPED":
-        return
-    run_command(["sc.exe", "stop", SERVICE_NAME], check=False)
-    wait_service("STOPPED")
-
-
-def restart_service() -> None:
-    stop_service()
-    start_service()
-
+# ---------- 通用辅助 ----------
 
 def load_exit_state() -> dict:
     if EXIT_STATE_PATH.exists():
@@ -159,95 +74,68 @@ def load_exit_state() -> dict:
 
 
 def save_exit_state(state: dict) -> None:
-    LOG_DIR.mkdir(exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     EXIT_STATE_PATH.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
 
 
-def sync_exit_routes() -> None:
-    config = load_config()
-    exit_nodes = config.get("exit_nodes") or []
-    if exit_nodes and service_state() == "RUNNING":
-        adapter = wait_for_tun()
-        apply_exit_network(adapter)
-    elif not exit_nodes:
-        clear_exit_network()
+def log_gui_event(text: str) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with GUI_LOG.open("a", encoding="utf-8") as handle:
+        handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
 
 
-def cli_json(*args: str):
-    stdout, _, _ = run_command([str(CLI), "-p", RPC_PORTAL, "-o", "json", *args])
-    return json.loads(stdout)
+def collect_logs_text() -> str:
+    chunks: list[str] = []
+    service_text = PLATFORM.service_log_text(400)
+    chunks.append("== 服务日志 ==")
+    for line in service_text.splitlines():
+        chunks.append(line if len(line) <= 800 else line[:800] + " …")
+    chunks.append("")
+    if GUI_LOG.exists():
+        content = GUI_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        chunks.append("== 面板日志 ==")
+        for line in content[-100:]:
+            chunks.append(line if len(line) <= 800 else line[:800] + " …")
+        chunks.append("")
+    return "\n".join(chunks)
 
 
-def fetch_peers() -> list[dict]:
-    return cli_json("peer", "list")
+# ---------- 服务与网卡 ----------
+
+def service_state() -> str:
+    return PLATFORM.service_state()
 
 
-def fetch_node_info() -> dict:
-    return cli_json("node", "info")
+def wait_service(target: str, *, timeout: float = 30.0) -> None:
+    PLATFORM.wait_service(target, timeout=timeout)
 
 
-def load_config() -> dict:
-    return tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+def start_service() -> None:
+    PLATFORM.start_service()
 
 
-def _toml_value(value) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    raise TypeError(f"无法写入 TOML 的值类型：{type(value).__name__}")
+def stop_service() -> None:
+    PLATFORM.stop_service()
 
 
-def dump_toml(config: dict) -> str:
-    lines: list[str] = []
-    for key, value in config.items():
-        if isinstance(value, dict) or (
-            isinstance(value, list) and value and isinstance(value[0], dict)
-        ):
-            continue
-        lines.append(f"{key} = {_toml_value(value)}")
-    for key, value in config.items():
-        if isinstance(value, dict):
-            lines.append("")
-            lines.append(f"[{key}]")
-            for inner_key, inner_value in value.items():
-                lines.append(f"{inner_key} = {_toml_value(inner_value)}")
-        elif isinstance(value, list) and value and isinstance(value[0], dict):
-            for item in value:
-                lines.append("")
-                lines.append(f"[[{key}]]")
-                for inner_key, inner_value in item.items():
-                    lines.append(f"{inner_key} = {_toml_value(inner_value)}")
-    return "\n".join(lines) + "\n"
+def restart_service() -> None:
+    stop_service()
+    start_service()
 
 
-def save_config(config: dict) -> None:
-    CONFIG_PATH.write_text(dump_toml(config), encoding="utf-8")
+def is_admin() -> bool:
+    return PLATFORM.is_elevated()
+
+
+def relaunch_as_admin() -> None:
+    PLATFORM.relaunch_elevated()
 
 
 def get_tun_adapter(effective: dict | None = None) -> dict | None:
-    if effective is None:
-        effective = tomllib.loads(fetch_node_info()["config"])
-    dev_name = effective.get("flags", {}).get("dev_name")
-    if not dev_name:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", dev_name):
-        raise RuntimeError(f"虚拟网卡名称不合法：{dev_name}")
-    script = (
-        "$adapter = Get-NetAdapter -Name '%s' -ErrorAction SilentlyContinue; "
-        "if ($null -eq $adapter) { 'null' } else { "
-        "$adapter | Select-Object Name, ifIndex, Status | ConvertTo-Json -Depth 3 }"
-    ) % dev_name
-    data = powershell_json(script)
-    if data is None:
-        return None
-    return {"name": data["Name"], "ifindex": int(data["ifIndex"]), "status": data["Status"]}
+    return PLATFORM.tun_adapter(effective)
 
 
 def wait_for_tun(*, timeout: float = 30.0) -> dict:
@@ -264,306 +152,53 @@ def wait_for_tun(*, timeout: float = 30.0) -> dict:
     raise TimeoutError(f"等待 EasyTier 虚拟网卡就绪超时：{last_error}")
 
 
-def get_exit_routes() -> list[dict]:
-    script = (
-        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') "
-        "-ErrorAction SilentlyContinue); "
-        "if ($routes.Count -eq 0) { '[]' } else { "
-        "$routes | ForEach-Object { [pscustomobject]@{ Prefix=$_.DestinationPrefix; IfIndex=$_.ifIndex; "
-        "Alias=$_.InterfaceAlias; Metric=$_.RouteMetric } } | ConvertTo-Json -Depth 3 }"
-    )
-    data = powershell_json(script)
-    if data is None:
-        return []
-    if isinstance(data, dict):
-        data = [data]
-    return data
-
-
-def clear_exit_routes(adapter_ifindex: int | None = None) -> None:
-    condition = "$_.InterfaceAlias -like 'et_*'"
-    if adapter_ifindex is not None:
-        condition = f"($_.InterfaceAlias -like 'et_*' -or $_.ifIndex -eq {int(adapter_ifindex)})"
-    script = (
-        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') "
-        "-ErrorAction SilentlyContinue | Where-Object { " + condition + " }); "
-        "foreach ($route in $routes) { Remove-NetRoute -InputObject $route -Confirm:$false -ErrorAction Stop }; "
-        "Write-Output $routes.Count"
-    )
-    powershell(script)
-
-
-def ensure_exit_routes(ifindex: int) -> None:
-    script = f"""
-$routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @('0.0.0.0/1', '128.0.0.0/1') -ErrorAction SilentlyContinue
-foreach ($route in $routes) {{
-    if ($route.ifIndex -eq {int(ifindex)} -or $route.InterfaceAlias -like 'et_*') {{
-        Remove-NetRoute -InputObject $route -Confirm:$false -ErrorAction Stop
-    }}
-}}
-New-NetRoute -DestinationPrefix '0.0.0.0/1' -InterfaceIndex {int(ifindex)} -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
-New-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceIndex {int(ifindex)} -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
-Write-Output 'applied'
-"""
-    powershell(script)
-
-
-def resolve_ipv4_hosts(hosts: list[str], *, timeout: float = 3.0) -> set[str]:
-    ips: set[str] = set()
-    lock = threading.Lock()
-
-    def worker(host: str) -> None:
-        try:
-            resolved = {info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET)}
-        except OSError:
-            return
-        with lock:
-            ips.update(resolved)
-
-    threads = [threading.Thread(target=worker, args=(host,), daemon=True) for host in hosts]
-    for thread in threads:
-        thread.start()
-    deadline = time.monotonic() + timeout
-    for thread in threads:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        thread.join(remaining)
-    return ips
-
-
-def config_peer_ips() -> set[str]:
-    config = load_config()
-    hosts: list[str] = []
-    ips: set[str] = set()
-    for peer in config.get("peer", []):
-        uri = peer.get("uri", "")
-        match = re.match(r"^[a-z0-9]+://([^/:]+)", uri)
-        if not match:
-            continue
-        host = match.group(1)
-        try:
-            ipaddress.IPv4Address(host)
-            ips.add(host)
-        except ValueError:
-            hosts.append(host)
-    ips.update(resolve_ipv4_hosts(hosts))
-    return ips
-
-
-def public_endpoint_ips_from_logs() -> set[str]:
-    if not SERVICE_LOG.exists():
-        return set()
-    with SERVICE_LOG.open("rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        size = handle.tell()
-        handle.seek(max(0, size - 512 * 1024))
-        text = handle.read().decode("utf-8", errors="replace")
-    ips: set[str] = set()
-    for match in re.finditer(
-        r'remote_addr: Some\(Url \{ url: "[a-z0-9]+://([0-9.]+):\d+"', text
-    ):
-        addr = ipaddress.IPv4Address(match.group(1))
-        if addr.is_global:
-            ips.add(str(addr))
-    for match in re.finditer(r"stun_host=([0-9.]+):\d+", text):
-        addr = ipaddress.IPv4Address(match.group(1))
-        if addr.is_global:
-            ips.add(str(addr))
-    return ips
-
-
-def stun_server_ips() -> set[str]:
-    config = load_config()
-    hosts = list(DEFAULT_STUN_HOSTNAMES) + list(config.get("stun_servers") or [])
-    ips: set[str] = set()
-    names: list[str] = []
-    for host in hosts:
-        host = host.strip()
-        if not host or host.startswith("txt:"):
-            continue
-        try:
-            ipaddress.IPv4Address(host)
-            ips.add(host)
-            continue
-        except ValueError:
-            names.append(host)
-    ips.update(resolve_ipv4_hosts(names))
-    return ips
-
-
-def get_physical_default_route() -> dict | None:
-    script = (
-        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' "
-        "-ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'et_*' "
-        "-and $_.NextHop -ne '0.0.0.0' }); "
-        "if ($routes.Count -eq 0) { 'null' } else { "
-        "$best = $routes | Sort-Object { $_.RouteMetric + "
-        "(Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $_.ifIndex -ErrorAction SilentlyContinue).InterfaceMetric } "
-        "| Select-Object -First 1; "
-        "[pscustomobject]@{ Gateway=$best.NextHop; IfIndex=$best.ifIndex; Alias=$best.InterfaceAlias } "
-        "| ConvertTo-Json -Depth 3 }"
-    )
-    data = powershell_json(script)
-    if data is None:
-        return None
-    return {
-        "gateway": data["Gateway"],
-        "ifindex": int(data["IfIndex"]),
-        "alias": data["Alias"],
-    }
-
-
-def existing_host_prefixes(ips: set[str]) -> set[str]:
-    if not ips:
-        return set()
-    prefixes = ", ".join(f"'{ip}/32'" for ip in sorted(ips))
-    script = (
-        f"$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix @({prefixes}) "
-        "-ErrorAction SilentlyContinue); "
-        "if ($routes.Count -eq 0) { '' } else { "
-        "$routes | ForEach-Object { $_.DestinationPrefix } }"
-    )
-    stdout = powershell(script)
-    return {line.strip() for line in stdout.splitlines() if line.strip()}
-
+# ---------- 出口路由与旁路 ----------
 
 def ensure_bypass_routes() -> list[str]:
     state = load_exit_state()
     recorded = set(state.get("bypass", []))
-    gateway = get_physical_default_route()
+    gateway = PLATFORM.physical_default_route()
     if gateway is None:
         raise RuntimeError("找不到物理网卡的默认网关，无法添加出口旁路路由")
-    candidates = config_peer_ips() | public_endpoint_ips_from_logs() | recorded
+    config = load_config(SETTINGS)
+    candidates = config_peer_ips(SETTINGS) | set(recorded)
+    candidates |= public_endpoint_ips(PLATFORM.service_log_text(400))
     if not recorded:
-        candidates |= stun_server_ips()
-    existing = existing_host_prefixes(candidates)
+        candidates |= stun_server_ips(config)
+    existing = PLATFORM.existing_host_routes(candidates)
     existing_ips = {prefix[: -len("/32")] for prefix in existing if prefix.endswith("/32")}
     to_add = sorted(candidates - existing_ips)
     if to_add:
-        lines = [
-            "New-NetRoute -DestinationPrefix '%s/32' -InterfaceIndex %d -NextHop '%s' "
-            "-RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
-            % (ip, gateway["ifindex"], gateway["gateway"])
-            for ip in to_add
-        ]
-        powershell("\n".join(lines) + "\nWrite-Output 'ok'")
+        PLATFORM.add_bypass_routes(to_add, gateway)
     state["bypass"] = sorted(recorded | set(to_add))
     save_exit_state(state)
     return state["bypass"]
 
 
 def remove_bypass_routes(ips: list[str]) -> None:
-    if not ips:
-        return
-    lines = [
-        "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '%s/32' -ErrorAction SilentlyContinue | "
-        "ForEach-Object { Remove-NetRoute -InputObject $_ -Confirm:$false -ErrorAction Stop }"
-        % ip
-        for ip in sorted(set(ips))
-    ]
-    powershell("\n".join(lines) + "\nWrite-Output 'ok'")
-
-
-def get_adapter_settings(alias: str) -> dict:
-    script = f"""
-$adapter = Get-NetAdapter -Name '{alias}' -ErrorAction Stop
-$guid = $adapter.InterfaceGuid
-$v4 = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.ServerAddresses }})
-$v6 = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.ServerAddresses }})
-$reg4 = Get-ItemProperty "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$guid" -ErrorAction SilentlyContinue
-$reg6 = Get-ItemProperty "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces\\$guid" -ErrorAction SilentlyContinue
-$binding = Get-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
-[pscustomobject]@{{
-  Alias = $adapter.Name
-  IfIndex = $adapter.ifIndex
-  V4 = @($v4)
-  V6 = @($v6)
-  StaticV4 = [string]$reg4.NameServer
-  StaticV6 = [string]$reg6.NameServer
-  IPv6Enabled = [bool]($binding.Enabled)
-}} | ConvertTo-Json -Depth 4
-"""
-    data = powershell_json(script)
-    if data is None:
-        raise RuntimeError(f"无法读取网卡 {alias} 的设置")
-    return {
-        "Alias": data["Alias"],
-        "IfIndex": int(data["IfIndex"]),
-        "V4": list(data.get("V4") or []),
-        "V6": list(data.get("V6") or []),
-        "StaticV4": data.get("StaticV4") or "",
-        "StaticV6": data.get("StaticV6") or "",
-        "IPv6Enabled": bool(data.get("IPv6Enabled")),
-    }
-
-
-def apply_exit_dns_and_ipv6(gateway: dict, tun_ifindex: int) -> None:
-    state = load_exit_state()
-    alias = gateway["alias"]
-    if "network" not in state:
-        state["network"] = get_adapter_settings(alias)
-        save_exit_state(state)
-    original = state["network"]
-    if original.get("IPv6Enabled"):
-        powershell(
-            f"Disable-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction Stop; "
-            "Write-Output 'ok'"
-        )
-    dns_list = ", ".join(f"'{server}'" for server in PANEL_DNS_SERVERS)
-    powershell(
-        f"Set-DnsClientServerAddress -InterfaceIndex {gateway['ifindex']} "
-        f"-ServerAddresses @({dns_list}) -ErrorAction Stop; "
-        f"Set-DnsClientServerAddress -InterfaceIndex {int(tun_ifindex)} "
-        f"-ServerAddresses @({dns_list}) -ErrorAction Stop; "
-        "Clear-DnsClientCache; Write-Output 'ok'"
-    )
-
-
-def restore_exit_dns_and_ipv6() -> None:
-    state = load_exit_state()
-    network = state.get("network")
-    if not network:
-        return
-    alias = network["Alias"]
-    ifindex = int(network["IfIndex"])
-    static_v4 = network.get("StaticV4") or ""
-    static_v6 = network.get("StaticV6") or ""
-    if static_v4 or static_v6:
-        parts: list[str] = []
-        for text in (static_v4, static_v6):
-            parts.extend(item for item in re.split(r"[,\s]+", text) if item)
-        addresses = ", ".join(f"'{item}'" for item in parts)
-        script = (
-            f"Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ServerAddresses @({addresses}) "
-            "-ErrorAction Stop; Clear-DnsClientCache; Write-Output 'ok'"
-        )
-    else:
-        script = (
-            f"Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ResetServerAddresses "
-            "-ErrorAction Stop; Clear-DnsClientCache; Write-Output 'ok'"
-        )
-    powershell(script)
-    if network.get("IPv6Enabled"):
-        powershell(
-            f"Enable-NetAdapterBinding -Name '{alias}' -ComponentID ms_tcpip6 -ErrorAction Stop; "
-            "Write-Output 'ok'"
-        )
-    state.pop("network", None)
-    save_exit_state(state)
+    if ips:
+        PLATFORM.remove_bypass_routes(ips)
 
 
 def apply_exit_network(adapter: dict) -> None:
     ensure_bypass_routes()
-    ensure_exit_routes(adapter["ifindex"])
-    gateway = get_physical_default_route()
+    PLATFORM.set_exit_routes(adapter)
+    gateway = PLATFORM.physical_default_route()
     if gateway is None:
         raise RuntimeError("找不到物理网卡的默认网关，无法设置出口的 DNS 与 IPv6 配置")
-    apply_exit_dns_and_ipv6(gateway, adapter["ifindex"])
+    state = load_exit_state()
+    network = state.get("network")
+    if network is None:
+        network = PLATFORM.capture_network(gateway["alias"])
+    updates = PLATFORM.apply_exit_dns_ipv6(gateway, adapter, PANEL_DNS_SERVERS)
+    network.update(updates)
+    state["network"] = network
+    state["tun"] = adapter["name"]
+    save_exit_state(state)
 
     def delayed_bypass_refresh() -> None:
         time.sleep(5.0)
-        config = load_config()
+        config = load_config(SETTINGS)
         if not config.get("exit_nodes"):
             return
         ensure_bypass_routes()
@@ -571,207 +206,84 @@ def apply_exit_network(adapter: dict) -> None:
     threading.Thread(target=delayed_bypass_refresh, daemon=True).start()
 
 
-def clear_tun_dns() -> None:
-    try:
-        adapter = get_tun_adapter()
-    except Exception:
-        return
-    if adapter is None:
-        return
-    powershell(
-        f"Set-DnsClientServerAddress -InterfaceIndex {adapter['ifindex']} "
-        "-ResetServerAddresses -ErrorAction SilentlyContinue; Write-Output 'ok'"
-    )
-
-
 def clear_exit_network() -> None:
-    clear_exit_routes()
-    clear_tun_dns()
     state = load_exit_state()
-    remove_bypass_routes(state.get("bypass", []))
-    state["bypass"] = []
-    save_exit_state(state)
-    restore_exit_dns_and_ipv6()
-
-
-def pythonw_path() -> Path:
-    candidate = Path(sys.executable).with_name("pythonw.exe")
-    if not candidate.exists():
-        raise FileNotFoundError(f"找不到 pythonw.exe：{candidate}")
-    return candidate
-
-
-def task_exists(name: str) -> bool:
-    _, _, code = run_command(["schtasks.exe", "/Query", "/TN", name], check=False)
-    return code == 0
-
-
-def create_autostart_task() -> None:
-    arguments = [
-        str(pythonw_path()),
-        str(Path(__file__).resolve()),
-        "--easytier-dir",
-        str(BASE_DIR),
-        "--tray",
-    ]
-    action = subprocess.list2cmdline(arguments)
-    run_command(
-        [
-            "schtasks.exe",
-            "/Create",
-            "/F",
-            "/TN",
-            AUTOSTART_TASK_NAME,
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
-            "/TR",
-            action,
-        ]
-    )
-
-
-def delete_task(name: str) -> None:
-    if task_exists(name):
-        run_command(["schtasks.exe", "/Delete", "/TN", name, "/F"])
-
-
-def migrate_legacy_task() -> None:
-    if task_exists(LEGACY_TASK_NAME):
-        create_autostart_task()
-        delete_task(LEGACY_TASK_NAME)
-
-
-def is_admin() -> bool:
-    return bool(ctypes.windll.shell32.IsUserAnAdmin())
-
-
-def relaunch_as_admin() -> None:
-    script = str(Path(__file__).resolve())
-    params = subprocess.list2cmdline([script, *sys.argv[1:]])
-    code = ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", sys.executable, params, str(BASE_DIR), 1
-    )
-    if code <= 32:
-        raise RuntimeError(f"无法以管理员身份启动面板（错误码 {code}）")
-
-
-def panel_instance_running() -> bool:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.OpenMutexW.restype = wintypes.HANDLE
-    handle = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)
-    if handle:
-        kernel32.CloseHandle(handle)
-        return True
-    return False
-
-
-def acquire_panel_mutex() -> bool:
-    global MUTEX_HANDLE
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if not handle:
-        raise OSError("无法创建面板的互斥量")
-    if ctypes.get_last_error() == 183:
-        kernel32.CloseHandle(handle)
-        return False
-    MUTEX_HANDLE = handle
-    return True
-
-
-def show_message(title: str, text: str, *, error: bool = False) -> None:
-    root = tk.Tk()
-    root.withdraw()
-    if error:
-        messagebox.showerror(title, text)
-    else:
-        messagebox.showinfo(title, text)
-    root.destroy()
-
-
-def describe_routes(routes: list[dict], adapter: dict | None) -> str:
-    if not routes:
-        return "未设置"
-    if adapter is None:
-        aliases = sorted({str(r["Alias"]) for r in routes})
-        return f"指向 {'、'.join(aliases)}（当前没有可用的 EasyTier 虚拟网卡）"
-    own = adapter["ifindex"]
-    own_alias = adapter["name"]
-    parts: list[str] = []
-    on_own = [r for r in routes if int(r["IfIndex"]) == own]
-    on_other = [r for r in routes if int(r["IfIndex"]) != own]
-    if on_own:
-        parts.append(f"已指向 {own_alias}（{len(on_own)} 条）")
-    if on_other:
-        aliases = sorted({str(r["Alias"]) for r in on_other})
-        parts.append(f"另有路由指向 {'、'.join(aliases)}")
-    return "；".join(parts) if parts else "未指向 EasyTier 虚拟网卡"
-
-
-def collect_logs_text() -> str:
-    lines: list[str] = []
-    for name, keep in (("easytier-svc.out.log", 200), ("easytier-svc.err.log", 200), ("gui.log", 100)):
-        path = LOG_DIR / name
-        if not path.exists():
-            continue
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        lines.append(f"== {name} ==")
-        for line in content[-keep:]:
-            lines.append(line if len(line) <= 800 else line[:800] + " …")
-        lines.append("")
-    return "\n".join(lines) if lines else "没有日志文件"
-
-
-def log_gui_event(text: str) -> None:
-    LOG_DIR.mkdir(exist_ok=True)
-    with GUI_LOG.open("a", encoding="utf-8") as handle:
-        handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
-
-
-def gather_snapshot() -> dict:
-    snapshot: dict = {}
-    try:
-        snapshot["service"] = service_state()
-    except Exception as exc:
-        snapshot["service"] = None
-        snapshot["service_error"] = str(exc)
-    try:
-        snapshot["info"] = fetch_node_info()
-    except Exception as exc:
-        snapshot["info"] = None
-        snapshot["info_error"] = str(exc)
-    try:
-        snapshot["peers"] = fetch_peers()
-    except Exception as exc:
-        snapshot["peers"] = None
-        snapshot["peers_error"] = str(exc)
-    try:
-        snapshot["config"] = load_config()
-    except Exception as exc:
-        snapshot["config"] = None
-        snapshot["config_error"] = str(exc)
-    snapshot["autostart"] = task_exists(AUTOSTART_TASK_NAME)
-    info = snapshot.get("info")
-    if info is not None:
+    dev = state.get("tun")
+    if dev is None:
         try:
-            effective = tomllib.loads(info["config"])
-            snapshot["adapter"] = get_tun_adapter(effective)
-            snapshot["routes"] = get_exit_routes()
+            adapter = get_tun_adapter()
+        except Exception:
+            adapter = None
+        dev = adapter["name"] if adapter else None
+    PLATFORM.clear_exit_routes(dev)
+    try:
+        current_adapter = get_tun_adapter()
+    except Exception:
+        current_adapter = None
+    PLATFORM.clear_tun_dns(current_adapter)
+    remove_bypass_routes(state.get("bypass", []))
+    network = state.get("network")
+    if network:
+        PLATFORM.restore_network(network)
+    save_exit_state({"bypass": []})
+
+
+def sync_exit_routes() -> None:
+    config = load_config(SETTINGS)
+    exit_nodes = config.get("exit_nodes") or []
+    if exit_nodes and service_state() == "RUNNING":
+        adapter = wait_for_tun()
+        apply_exit_network(adapter)
+    elif not exit_nodes:
+        clear_exit_network()
+
+
+def apply_exit_routes_background() -> int:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    def log(text: str) -> None:
+        with GUI_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+
+    if not PLATFORM.is_elevated():
+        log("应用出口设置失败：需要 root 权限")
+        return 1
+    config = load_config(SETTINGS)
+    exit_nodes = config.get("exit_nodes") or []
+    if not exit_nodes:
+        log("配置中没有 exit_nodes，无需应用出口设置")
+        return 0
+    deadline = time.monotonic() + 120.0
+    last_error = "服务尚未就绪"
+    while time.monotonic() < deadline:
+        try:
+            if service_state() != "RUNNING":
+                time.sleep(2.0)
+                continue
+            adapter = get_tun_adapter()
         except Exception as exc:
-            snapshot["route_error"] = str(exc)
-    return snapshot
+            last_error = str(exc)
+            time.sleep(2.0)
+            continue
+        if adapter is None:
+            time.sleep(2.0)
+            continue
+        apply_exit_network(adapter)
+        log(f"已应用出口设置：{exit_nodes[0]} → {adapter['name']}")
+        return 0
+    log(f"应用出口设置超时：{last_error}")
+    return 1
 
 
-class App(tk.Tk):
+# ---------- 界面 ----------
+
+class App(tk.Tk if tk is not None else object):
     def __init__(self, start_hidden: bool = False) -> None:
         super().__init__()
         if start_hidden:
             self.withdraw()
-        self.title("EasyTier 管理面板")
+        platform_label = "Windows" if SETTINGS.platform == "windows" else "Linux"
+        self.title(f"EasyTier 管理面板（{platform_label}）")
         self.geometry("940x680")
         self.minsize(840, 580)
 
@@ -779,7 +291,7 @@ class App(tk.Tk):
         self.refresh_in_flight = False
         self.pending_refresh: str | None = None
         self.route_lock = threading.Lock()
-        self.action_buttons: list[ttk.Widget] = []
+        self.action_buttons = []
         self.exit_map: dict[str, str | None] = {}
         self.node_info: dict | None = None
         self.adapter: dict | None = None
@@ -812,12 +324,15 @@ class App(tk.Tk):
 
         self._build()
         self._setup_tray()
-        if ICON_ICO.exists():
+        if ICON_ICO.exists() and sys.platform == "win32":
             self.iconbitmap(str(ICON_ICO))
         self.admin_var.set(
             "管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）"
         )
-        self.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        if self.tray_icon is None:
+            self.protocol("WM_DELETE_WINDOW", self.destroy)
+        else:
+            self.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.after(80, self._poll_queue)
         self.after(100, self.refresh_all)
         self.after(1000, self._sync_routes_on_startup)
@@ -851,7 +366,7 @@ class App(tk.Tk):
         ).pack(side="right")
         self.autostart_checkbutton = ttk.Checkbutton(
             row3,
-            text="开机自启（托盘）",
+            text=PLATFORM.autostart_label,
             variable=self.autostart_var,
             command=self.on_toggle_autostart,
         )
@@ -958,8 +473,7 @@ class App(tk.Tk):
             text=(
                 "选择一台在线节点作为出口，本机全部流量会经它转发到互联网。应用时会写入 exit_nodes、重启服务，\n"
                 "把 0.0.0.0/1 与 128.0.0.0/1 路由指向 EasyTier 虚拟网卡，为隧道自身使用的公网地址添加旁路路由，\n"
-                "并把物理网卡的 DNS 切换为 8.8.8.8 与 1.1.1.1、停用该网卡的 IPv6。"
-                "选择“不使用出口节点”会撤销以上全部改动。"
+                "并切换 DNS、停用物理网卡的 IPv6。选择“不使用出口节点”会撤销以上全部改动。"
             ),
             justify="left",
             foreground="#333333",
@@ -1063,7 +577,7 @@ class App(tk.Tk):
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill="x", pady=(0, 6))
         ttk.Button(toolbar, text="刷新日志", command=self.refresh_logs).pack(side="left")
-        ttk.Label(toolbar, text="来源：logs\\easytier-svc.out.log 与 easytier-svc.err.log").pack(
+        ttk.Label(toolbar, text=f"来源：{PLATFORM.log_source_text} 与面板日志").pack(
             side="left", padx=(10, 0)
         )
 
@@ -1083,40 +597,50 @@ class App(tk.Tk):
         self.secret_entry.configure(show="" if self.show_secret.get() else "*")
 
     def _setup_tray(self) -> None:
-        if pystray is None or Image is None:
-            raise RuntimeError(f"缺少 pystray 或 Pillow，请先在项目目录执行 uv sync：{IMPORT_ERROR}")
+        if Image is None:
+            self.status_var.set(f"系统托盘不可用：{PIL_ERROR}")
+            return
         if not ICON_PNG.exists():
-            raise FileNotFoundError(f"找不到托盘图标：{ICON_PNG}")
-        image = Image.open(ICON_PNG)
-        image.load()
-        menu = pystray.Menu(
-            pystray.MenuItem(
-                "显示面板",
-                lambda icon, item: self.message_queue.put(("tray", "show")),
-                default=True,
-            ),
-            pystray.MenuItem(lambda item: self.tray_state["service"], None, enabled=False),
-            pystray.MenuItem(lambda item: self.tray_state["exit"], None, enabled=False),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                "启动服务",
-                lambda icon, item: self.message_queue.put(("tray", "start")),
-            ),
-            pystray.MenuItem(
-                "停止服务",
-                lambda icon, item: self.message_queue.put(("tray", "stop")),
-            ),
-            pystray.MenuItem(
-                "重启服务",
-                lambda icon, item: self.message_queue.put(("tray", "restart")),
-            ),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                "退出面板",
-                lambda icon, item: self.message_queue.put(("tray", "quit")),
-            ),
-        )
-        self.tray_icon = pystray.Icon("easytier-panel", image, "EasyTier 管理面板", menu)
+            self.status_var.set(f"系统托盘不可用：找不到图标 {ICON_PNG}")
+            return
+        try:
+            import pystray
+
+            image = Image.open(ICON_PNG)
+            image.load()
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "显示面板",
+                    lambda icon, item: self.message_queue.put(("tray", "show")),
+                    default=True,
+                ),
+                pystray.MenuItem(lambda item: self.tray_state["service"], None, enabled=False),
+                pystray.MenuItem(lambda item: self.tray_state["exit"], None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "启动服务",
+                    lambda icon, item: self.message_queue.put(("tray", "start")),
+                ),
+                pystray.MenuItem(
+                    "停止服务",
+                    lambda icon, item: self.message_queue.put(("tray", "stop")),
+                ),
+                pystray.MenuItem(
+                    "重启服务",
+                    lambda icon, item: self.message_queue.put(("tray", "restart")),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "退出面板",
+                    lambda icon, item: self.message_queue.put(("tray", "quit")),
+                ),
+            )
+            self.tray_icon = pystray.Icon("easytier-panel", image, "EasyTier 管理面板", menu)
+        except Exception as exc:
+            self.tray_icon = None
+            self.status_var.set(f"系统托盘不可用：{exc}")
+            log_gui_event(f"系统托盘不可用：{exc}")
+            return
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def handle_tray_action(self, action: str) -> None:
@@ -1163,9 +687,9 @@ class App(tk.Tk):
 
         def action() -> None:
             if enabled:
-                create_autostart_task()
+                PLATFORM.install_autostart()
             else:
-                delete_task(AUTOSTART_TASK_NAME)
+                PLATFORM.uninstall_autostart()
 
         self._run_action("正在更新开机自启设置…", action)
 
@@ -1243,23 +767,23 @@ class App(tk.Tk):
         def worker() -> None:
             try:
                 with self.route_lock:
-                    migrate_legacy_task()
-                    config = load_config()
+                    PLATFORM.migrate_legacy()
+                    config = load_config(SETTINGS)
                     exit_nodes = config.get("exit_nodes") or []
                     if exit_nodes and service_state() != "RUNNING":
-                        self.message_queue.put(("sync_done", "服务未运行，跳过出口路由同步"))
+                        self.message_queue.put(("sync_done", "服务未运行，跳过出口设置同步"))
                         return
                     if exit_nodes:
                         adapter = wait_for_tun(timeout=15.0)
                         apply_exit_network(adapter)
                         self.message_queue.put(
-                            ("sync_done", f"已按配置应用出口路由：{exit_nodes[0]}")
+                            ("sync_done", f"已按配置应用出口设置：{exit_nodes[0]}")
                         )
                     else:
                         clear_exit_network()
-                        self.message_queue.put(("sync_done", "出口路由与配置一致"))
+                        self.message_queue.put(("sync_done", "出口设置与配置一致"))
             except Exception as exc:
-                self.message_queue.put(("sync_done", f"同步出口路由失败：{exc}"))
+                self.message_queue.put(("sync_done", f"同步出口设置失败：{exc}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1302,9 +826,7 @@ class App(tk.Tk):
         self.after(80, self._poll_queue)
 
     def apply_snapshot(self, snap: dict, mode: str) -> None:
-        self.admin_var.set(
-            "管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）"
-        )
+        self.admin_var.set("管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）")
         service = snap.get("service")
         if service is None:
             service_display = "未知"
@@ -1503,7 +1025,7 @@ class App(tk.Tk):
             return
 
         def action() -> None:
-            config = load_config()
+            config = load_config(SETTINGS)
             current = config.get("exit_nodes") or []
             target = [] if exit_ip is None else [exit_ip]
             changed = current != target
@@ -1514,7 +1036,7 @@ class App(tk.Tk):
             if exit_ip is None:
                 clear_exit_network()
             if changed:
-                save_config(config)
+                save_config(SETTINGS, config)
                 restart_service()
             if exit_ip is not None:
                 adapter = wait_for_tun()
@@ -1536,13 +1058,13 @@ class App(tk.Tk):
             return
 
         def action() -> None:
-            config = load_config()
+            config = load_config(SETTINGS)
             flags = config.setdefault("flags", {})
             current = bool(flags.get("enable_exit_node", False))
             if current == enabled:
                 return
             flags["enable_exit_node"] = enabled
-            save_config(config)
+            save_config(SETTINGS, config)
             restart_service()
             sync_exit_routes()
 
@@ -1589,7 +1111,7 @@ class App(tk.Tk):
             return
 
         def action() -> None:
-            config = load_config()
+            config = load_config(SETTINGS)
             config["hostname"] = hostname
             config["ipv4"] = ipv4
             config["listeners"] = listeners
@@ -1597,7 +1119,7 @@ class App(tk.Tk):
             identity["network_name"] = netname
             identity["network_secret"] = secret
             config["peer"] = [{"uri": uri} for uri in peers]
-            save_config(config)
+            save_config(SETTINGS, config)
             restart_service()
             sync_exit_routes()
 
@@ -1630,27 +1152,73 @@ class App(tk.Tk):
             self.ip_result_var.set(ip)
 
 
+# ---------- 快照与启动 ----------
+
+def gather_snapshot() -> dict:
+    snapshot: dict = {}
+    try:
+        snapshot["service"] = service_state()
+    except Exception as exc:
+        snapshot["service"] = None
+        snapshot["service_error"] = str(exc)
+    try:
+        snapshot["info"] = fetch_node_info(SETTINGS)
+    except Exception as exc:
+        snapshot["info"] = None
+        snapshot["info_error"] = str(exc)
+    try:
+        snapshot["peers"] = fetch_peers(SETTINGS)
+    except Exception as exc:
+        snapshot["peers"] = None
+        snapshot["peers_error"] = str(exc)
+    try:
+        snapshot["config"] = load_config(SETTINGS)
+    except Exception as exc:
+        snapshot["config"] = None
+        snapshot["config_error"] = str(exc)
+    snapshot["autostart"] = PLATFORM.autostart_exists()
+    info = snapshot.get("info")
+    if info is not None:
+        try:
+            effective = tomllib.loads(info["config"])
+            snapshot["adapter"] = get_tun_adapter(effective)
+            snapshot["routes"] = PLATFORM.exit_routes()
+        except Exception as exc:
+            snapshot["route_error"] = str(exc)
+    return snapshot
+
+
+def show_message(title: str, text: str, *, error: bool = False) -> None:
+    root = tk.Tk()
+    root.withdraw()
+    if error:
+        messagebox.showerror(title, text)
+    else:
+        messagebox.showinfo(title, text)
+    root.destroy()
+
+
 def main() -> None:
     tray_mode = "--tray" in sys.argv
-    if IMPORT_ERROR is not None:
-        show_message(
-            "缺少依赖",
-            f"缺少运行依赖，请在项目目录执行 uv sync 后重试：\n{IMPORT_ERROR}",
-            error=True,
-        )
+    if TK_ERROR is not None:
+        print(f"缺少图形界面依赖，请在项目目录执行 uv sync：{TK_ERROR}", file=sys.stderr)
         sys.exit(1)
-    if panel_instance_running():
+    try:
+        instance_running = PLATFORM.single_instance_running()
+    except PermissionError:
+        instance_running = False
+    if instance_running:
         if not tray_mode:
             show_message("EasyTier 管理面板", "面板已经在运行，请在系统托盘中查看。")
         return
-    if not is_admin():
+    if not PLATFORM.is_elevated():
         try:
-            relaunch_as_admin()
+            PLATFORM.relaunch_elevated()
         except Exception as exc:
             show_message("需要管理员权限", str(exc), error=True)
             sys.exit(1)
         return
-    if not acquire_panel_mutex():
+    if not PLATFORM.acquire_single_instance():
         if not tray_mode:
             show_message("EasyTier 管理面板", "面板已经在运行，请在系统托盘中查看。")
         return
@@ -1659,4 +1227,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--apply-exit-routes" in sys.argv:
+        sys.exit(apply_exit_routes_background())
     main()

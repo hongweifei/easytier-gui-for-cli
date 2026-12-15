@@ -6,3 +6,4 @@ logs/
 bin/
 *.exe
 *.log
+panel.lock
