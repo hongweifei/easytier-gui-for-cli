@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import ipaddress
 import json
 import os
@@ -21,15 +22,40 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-BASE_DIR = Path(__file__).resolve().parent
+try:
+    import pystray
+    from PIL import Image
+except ImportError as exc:
+    pystray = None
+    Image = None
+    IMPORT_ERROR: ImportError | None = exc
+else:
+    IMPORT_ERROR = None
+
+
+def _resolve_base_dir(argv: list[str]) -> Path:
+    for index, arg in enumerate(argv):
+        if arg == "--easytier-dir":
+            if index + 1 >= len(argv):
+                raise SystemExit("--easytier-dir 需要一个目录参数")
+            return Path(argv[index + 1]).resolve()
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _resolve_base_dir(sys.argv)
 BIN_DIR = BASE_DIR / "bin"
 CLI = BIN_DIR / "easytier-cli.exe"
 CONFIG_PATH = BASE_DIR / "config.toml"
 LOG_DIR = BASE_DIR / "logs"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+ICON_PNG = ASSETS_DIR / "easytier.png"
+ICON_ICO = ASSETS_DIR / "easytier.ico"
 SERVICE_NAME = "EasyTier"
 RPC_PORTAL = "127.0.0.1:15888"
-ROUTE_TASK_NAME = "EasyTier Exit Routes"
-ROUTE_LOG = LOG_DIR / "gui-routes.log"
+AUTOSTART_TASK_NAME = "EasyTier 管理面板"
+LEGACY_TASK_NAME = "EasyTier Exit Routes"
+MUTEX_NAME = "Local\\EasyTierPanelMutex"
+MUTEX_HANDLE = None
 GUI_LOG = LOG_DIR / "gui.log"
 EXIT_STATE_PATH = LOG_DIR / "exit-state.json"
 SERVICE_LOG = LOG_DIR / "easytier-svc.out.log"
@@ -546,20 +572,27 @@ def pythonw_path() -> Path:
     return candidate
 
 
-def route_task_exists() -> bool:
-    _, _, code = run_command(["schtasks.exe", "/Query", "/TN", ROUTE_TASK_NAME], check=False)
+def task_exists(name: str) -> bool:
+    _, _, code = run_command(["schtasks.exe", "/Query", "/TN", name], check=False)
     return code == 0
 
 
-def create_route_task() -> None:
-    action = f'"{pythonw_path()}" "{Path(__file__).resolve()}" --apply-exit-routes'
+def create_autostart_task() -> None:
+    arguments = [
+        str(pythonw_path()),
+        str(Path(__file__).resolve()),
+        "--easytier-dir",
+        str(BASE_DIR),
+        "--tray",
+    ]
+    action = subprocess.list2cmdline(arguments)
     run_command(
         [
             "schtasks.exe",
             "/Create",
             "/F",
             "/TN",
-            ROUTE_TASK_NAME,
+            AUTOSTART_TASK_NAME,
             "/SC",
             "ONLOGON",
             "/RL",
@@ -570,40 +603,15 @@ def create_route_task() -> None:
     )
 
 
-def delete_route_task() -> None:
-    if route_task_exists():
-        run_command(["schtasks.exe", "/Delete", "/TN", ROUTE_TASK_NAME, "/F"])
+def delete_task(name: str) -> None:
+    if task_exists(name):
+        run_command(["schtasks.exe", "/Delete", "/TN", name, "/F"])
 
 
-def apply_exit_routes_background() -> int:
-    LOG_DIR.mkdir(exist_ok=True)
-
-    def log(text: str) -> None:
-        with ROUTE_LOG.open("a", encoding="utf-8") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
-
-    config = load_config()
-    exit_nodes = config.get("exit_nodes") or []
-    if not exit_nodes:
-        log("配置中没有 exit_nodes，无需应用出口路由")
-        return 0
-    deadline = time.monotonic() + 120.0
-    last_error = "服务尚未就绪"
-    while time.monotonic() < deadline:
-        try:
-            adapter = get_tun_adapter()
-        except Exception as exc:
-            last_error = str(exc)
-            time.sleep(2.0)
-            continue
-        if adapter is None:
-            time.sleep(2.0)
-            continue
-        apply_exit_network(adapter)
-        log(f"已应用出口路由：{exit_nodes[0]} → {adapter['name']}（ifIndex {adapter['ifindex']}）")
-        return 0
-    log(f"应用出口路由超时：{last_error}")
-    return 1
+def migrate_legacy_task() -> None:
+    if task_exists(LEGACY_TASK_NAME):
+        create_autostart_task()
+        delete_task(LEGACY_TASK_NAME)
 
 
 def is_admin() -> bool:
@@ -618,6 +626,42 @@ def relaunch_as_admin() -> None:
     )
     if code <= 32:
         raise RuntimeError(f"无法以管理员身份启动面板（错误码 {code}）")
+
+
+def panel_instance_running() -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    handle = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)
+    if handle:
+        kernel32.CloseHandle(handle)
+        return True
+    return False
+
+
+def acquire_panel_mutex() -> bool:
+    global MUTEX_HANDLE
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        raise OSError("无法创建面板的互斥量")
+    if ctypes.get_last_error() == 183:
+        kernel32.CloseHandle(handle)
+        return False
+    MUTEX_HANDLE = handle
+    return True
+
+
+def show_message(title: str, text: str, *, error: bool = False) -> None:
+    root = tk.Tk()
+    root.withdraw()
+    if error:
+        messagebox.showerror(title, text)
+    else:
+        messagebox.showinfo(title, text)
+    root.destroy()
 
 
 def describe_routes(routes: list[dict], adapter: dict | None) -> str:
@@ -681,7 +725,7 @@ def gather_snapshot() -> dict:
     except Exception as exc:
         snapshot["config"] = None
         snapshot["config_error"] = str(exc)
-    snapshot["task_exists"] = route_task_exists()
+    snapshot["autostart"] = task_exists(AUTOSTART_TASK_NAME)
     info = snapshot.get("info")
     if info is not None:
         try:
@@ -694,8 +738,10 @@ def gather_snapshot() -> dict:
 
 
 class App(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, start_hidden: bool = False) -> None:
         super().__init__()
+        if start_hidden:
+            self.withdraw()
         self.title("EasyTier 管理面板")
         self.geometry("940x680")
         self.minsize(840, 580)
@@ -708,7 +754,11 @@ class App(tk.Tk):
         self.adapter: dict | None = None
         self.message_queue: queue.Queue = queue.Queue()
         self.auto_refresh = tk.BooleanVar(value=True)
+        self.autostart_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="就绪")
+        self.tray_icon = None
+        self.tray_state = {"service": "服务：读取中", "exit": "出口：读取中"}
+        self.hide_hint_shown = False
 
         self.service_var = tk.StringVar(value="服务状态：读取中")
         self.node_var = tk.StringVar(value="节点：读取中")
@@ -723,7 +773,6 @@ class App(tk.Tk):
         self.exit_current_var = tk.StringVar(value="")
         self.exit_choice = tk.StringVar(value="不使用出口节点")
         self.local_exit = tk.BooleanVar(value=False)
-        self.auto_route_task = tk.BooleanVar(value=False)
         self.show_secret = tk.BooleanVar(value=False)
         self.hostname_var = tk.StringVar()
         self.ipv4_var = tk.StringVar()
@@ -731,10 +780,13 @@ class App(tk.Tk):
         self.secret_var = tk.StringVar()
 
         self._build()
+        self._setup_tray()
+        if ICON_ICO.exists():
+            self.iconbitmap(str(ICON_ICO))
         self.admin_var.set(
             "管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）"
         )
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.after(80, self._poll_queue)
         self.after(100, self.refresh_all)
         self.after(1000, self._sync_routes_on_startup)
@@ -766,6 +818,12 @@ class App(tk.Tk):
         ttk.Checkbutton(
             row3, text="自动刷新节点列表", variable=self.auto_refresh
         ).pack(side="right")
+        ttk.Checkbutton(
+            row3,
+            text="开机自启（托盘）",
+            variable=self.autostart_var,
+            command=self.on_toggle_autostart,
+        ).pack(side="right", padx=(0, 12))
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 6))
@@ -878,12 +936,6 @@ class App(tk.Tk):
             anchor="w", pady=(8, 0)
         )
 
-        ttk.Checkbutton(
-            frame,
-            text="登录时自动应用出口路由（创建计划任务，开机后无需手动打开面板）",
-            variable=self.auto_route_task,
-        ).pack(anchor="w", pady=(12, 0))
-
         ttk.Separator(frame).pack(fill="x", pady=16)
 
         ttk.Label(
@@ -983,6 +1035,93 @@ class App(tk.Tk):
     def _toggle_secret(self) -> None:
         self.secret_entry.configure(show="" if self.show_secret.get() else "*")
 
+    def _setup_tray(self) -> None:
+        if pystray is None or Image is None:
+            raise RuntimeError(f"缺少 pystray 或 Pillow，请先在项目目录执行 uv sync：{IMPORT_ERROR}")
+        if not ICON_PNG.exists():
+            raise FileNotFoundError(f"找不到托盘图标：{ICON_PNG}")
+        image = Image.open(ICON_PNG)
+        image.load()
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                "显示面板",
+                lambda icon, item: self.message_queue.put(("tray", "show")),
+                default=True,
+            ),
+            pystray.MenuItem(lambda item: self.tray_state["service"], None, enabled=False),
+            pystray.MenuItem(lambda item: self.tray_state["exit"], None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "启动服务",
+                lambda icon, item: self.message_queue.put(("tray", "start")),
+            ),
+            pystray.MenuItem(
+                "停止服务",
+                lambda icon, item: self.message_queue.put(("tray", "stop")),
+            ),
+            pystray.MenuItem(
+                "重启服务",
+                lambda icon, item: self.message_queue.put(("tray", "restart")),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "退出面板",
+                lambda icon, item: self.message_queue.put(("tray", "quit")),
+            ),
+        )
+        self.tray_icon = pystray.Icon("easytier-panel", image, "EasyTier 管理面板", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def handle_tray_action(self, action: str) -> None:
+        if action == "show":
+            self.show_window()
+        elif action == "start":
+            self.on_start()
+        elif action == "stop":
+            self.on_stop()
+        elif action == "restart":
+            self.on_restart()
+        elif action == "quit":
+            self.quit_app()
+        else:
+            raise ValueError(f"未知的托盘操作：{action}")
+
+    def show_window(self) -> None:
+        self.deiconify()
+        self.state("normal")
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(300, lambda: self.attributes("-topmost", False))
+        self.focus_force()
+
+    def hide_to_tray(self) -> None:
+        self.withdraw()
+        if not self.hide_hint_shown and self.tray_icon is not None:
+            self.hide_hint_shown = True
+            self.tray_icon.notify(
+                "面板已最小化到系统托盘，双击托盘图标可以重新打开。",
+                "EasyTier 管理面板",
+            )
+
+    def quit_app(self) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
+            self.tray_icon = None
+        self.destroy()
+
+    def on_toggle_autostart(self) -> None:
+        if not self.require_admin():
+            return
+        enabled = bool(self.autostart_var.get())
+
+        def action() -> None:
+            if enabled:
+                create_autostart_task()
+            else:
+                delete_task(AUTOSTART_TASK_NAME)
+
+        self._run_action("正在更新开机自启设置…", action)
+
     def require_admin(self) -> bool:
         if is_admin():
             return True
@@ -1045,6 +1184,7 @@ class App(tk.Tk):
 
         def worker() -> None:
             try:
+                migrate_legacy_task()
                 config = load_config()
                 exit_nodes = config.get("exit_nodes") or []
                 if exit_nodes and service_state() != "RUNNING":
@@ -1091,11 +1231,14 @@ class App(tk.Tk):
                 self.status_var.set("操作失败")
                 log_gui_event(f"失败：{payload}")
                 messagebox.showerror("操作失败", payload)
+                self.refresh_async("quick")
             elif kind == "action_done":
                 self.operation_running = False
                 self.status_var.set("完成")
                 log_gui_event("完成")
                 self.refresh_async(payload)
+            elif kind == "tray":
+                self.handle_tray_action(payload)
         self.after(80, self._poll_queue)
 
     def apply_snapshot(self, snap: dict, mode: str) -> None:
@@ -1104,9 +1247,11 @@ class App(tk.Tk):
         )
         service = snap.get("service")
         if service is None:
+            service_display = "未知"
             self.service_var.set(f"服务状态：{snap.get('service_error', '')}")
         else:
             self.service_var.set(f"服务状态：{service}")
+            service_display = {"RUNNING": "运行中", "STOPPED": "已停止"}.get(service, service)
 
         peers = snap.get("peers")
         if peers is not None:
@@ -1114,6 +1259,7 @@ class App(tk.Tk):
 
         info = snap.get("info")
         if info is None:
+            exit_display = "未知"
             self.node_info = None
             self.node_var.set("节点：服务未就绪")
             self.network_var.set("")
@@ -1142,8 +1288,10 @@ class App(tk.Tk):
                         host = peer.get("hostname", "")
                         break
                 label = f"{host}（{exit_nodes[0]}）" if host else exit_nodes[0]
+                exit_display = label
                 self.exit_var.set(f"当前出口节点：{label}")
             else:
+                exit_display = "未启用"
                 self.exit_var.set("当前出口节点：未启用")
             local_exit_flag = bool(effective.get("flags", {}).get("enable_exit_node", False))
             self.local_exit_state_var.set(
@@ -1159,9 +1307,17 @@ class App(tk.Tk):
                     text += f"；旁路地址 {len(bypass)} 个"
                 self.route_var.set(f"出口路由：{text}")
 
+        if "autostart" in snap:
+            self.autostart_var.set(bool(snap["autostart"]))
+        self.tray_state["service"] = f"服务：{service_display}"
+        self.tray_state["exit"] = f"出口：{exit_display}"
+        if self.tray_icon is not None:
+            self.tray_icon.title = f"EasyTier 管理面板 — 服务{service_display}"
+            self.tray_icon.update_menu()
+
         config = snap.get("config")
         if config is not None and mode in ("exit", "full"):
-            self.apply_exit_config(config, peers, snap.get("task_exists", False))
+            self.apply_exit_config(config, peers)
         if mode == "full":
             if config is not None:
                 self.fill_config_form(config)
@@ -1190,9 +1346,7 @@ class App(tk.Tk):
                 ),
             )
 
-    def apply_exit_config(
-        self, config: dict, peers: list[dict] | None, task_exists: bool
-    ) -> None:
+    def apply_exit_config(self, config: dict, peers: list[dict] | None) -> None:
         exit_nodes = config.get("exit_nodes") or []
         current = exit_nodes[0] if exit_nodes else None
         options: dict[str, str | None] = {"不使用出口节点": None}
@@ -1214,7 +1368,6 @@ class App(tk.Tk):
             "当前配置：未启用出口节点" if current is None else f"当前配置：exit_nodes = {current}"
         )
         self.local_exit.set(bool(config.get("flags", {}).get("enable_exit_node", False)))
-        self.auto_route_task.set(task_exists)
 
     def fill_config_form(self, config: dict) -> None:
         self.hostname_var.set(config.get("hostname", ""))
@@ -1308,10 +1461,6 @@ class App(tk.Tk):
                 apply_exit_network(adapter)
             else:
                 clear_exit_network()
-            if exit_ip is not None and self.auto_route_task.get():
-                create_route_task()
-            else:
-                delete_route_task()
 
         self._run_action("正在应用出口节点设置…", action, "exit")
 
@@ -1422,21 +1571,32 @@ class App(tk.Tk):
 
 
 def main() -> None:
-    app = App()
-    app.mainloop()
-
-
-if __name__ == "__main__":
-    if "--apply-exit-routes" in sys.argv:
-        sys.exit(apply_exit_routes_background())
+    tray_mode = "--tray" in sys.argv
+    if IMPORT_ERROR is not None:
+        show_message(
+            "缺少依赖",
+            f"缺少运行依赖，请在项目目录执行 uv sync 后重试：\n{IMPORT_ERROR}",
+            error=True,
+        )
+        sys.exit(1)
+    if panel_instance_running():
+        if not tray_mode:
+            show_message("EasyTier 管理面板", "面板已经在运行，请在系统托盘中查看。")
+        return
     if not is_admin():
         try:
             relaunch_as_admin()
         except Exception as exc:
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror("需要管理员权限", str(exc))
-            root.destroy()
+            show_message("需要管理员权限", str(exc), error=True)
             sys.exit(1)
-        sys.exit(0)
+        return
+    if not acquire_panel_mutex():
+        if not tray_mode:
+            show_message("EasyTier 管理面板", "面板已经在运行，请在系统托盘中查看。")
+        return
+    app = App(start_hidden=tray_mode)
+    app.mainloop()
+
+
+if __name__ == "__main__":
     main()
