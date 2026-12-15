@@ -339,17 +339,65 @@ def describe_routes(routes: list[dict], adapter: dict | None) -> str:
     if adapter is None:
         aliases = sorted({str(r["Alias"]) for r in routes})
         return f"指向 {'、'.join(aliases)}（当前没有可用的 EasyTier 虚拟网卡）"
-    own = adapter["ifindex"] if adapter else None
-    own_alias = adapter["name"] if adapter else None
+    own = adapter["ifindex"]
+    own_alias = adapter["name"]
     parts: list[str] = []
-    on_own = [r for r in routes if own is not None and int(r["IfIndex"]) == own]
-    on_other = [r for r in routes if own is None or int(r["IfIndex"]) != own]
+    on_own = [r for r in routes if int(r["IfIndex"]) == own]
+    on_other = [r for r in routes if int(r["IfIndex"]) != own]
     if on_own:
         parts.append(f"已指向 {own_alias}（{len(on_own)} 条）")
     if on_other:
         aliases = sorted({str(r["Alias"]) for r in on_other})
         parts.append(f"另有路由指向 {'、'.join(aliases)}")
     return "；".join(parts) if parts else "未指向 EasyTier 虚拟网卡"
+
+
+def collect_logs_text() -> str:
+    lines: list[str] = []
+    for name in ("easytier-svc.out.log", "easytier-svc.err.log"):
+        path = LOG_DIR / name
+        if not path.exists():
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines.append(f"== {name} ==")
+        for line in content[-200:]:
+            lines.append(line if len(line) <= 800 else line[:800] + " …")
+        lines.append("")
+    return "\n".join(lines) if lines else "没有日志文件"
+
+
+def gather_snapshot() -> dict:
+    snapshot: dict = {}
+    try:
+        snapshot["service"] = service_state()
+    except Exception as exc:
+        snapshot["service"] = None
+        snapshot["service_error"] = str(exc)
+    try:
+        snapshot["info"] = fetch_node_info()
+    except Exception as exc:
+        snapshot["info"] = None
+        snapshot["info_error"] = str(exc)
+    try:
+        snapshot["peers"] = fetch_peers()
+    except Exception as exc:
+        snapshot["peers"] = None
+        snapshot["peers_error"] = str(exc)
+    try:
+        snapshot["config"] = load_config()
+    except Exception as exc:
+        snapshot["config"] = None
+        snapshot["config_error"] = str(exc)
+    snapshot["task_exists"] = route_task_exists()
+    info = snapshot.get("info")
+    if info is not None:
+        try:
+            effective = tomllib.loads(info["config"])
+            snapshot["adapter"] = get_tun_adapter(effective)
+            snapshot["routes"] = get_exit_routes()
+        except Exception as exc:
+            snapshot["route_error"] = str(exc)
+    return snapshot
 
 
 class App(tk.Tk):
@@ -359,11 +407,13 @@ class App(tk.Tk):
         self.geometry("940x680")
         self.minsize(840, 580)
 
-        self.busy = False
+        self.operation_running = False
+        self.refresh_in_flight = False
+        self.pending_refresh: str | None = None
         self.exit_map: dict[str, str | None] = {}
         self.node_info: dict | None = None
         self.adapter: dict | None = None
-        self.ip_queue: queue.Queue = queue.Queue()
+        self.message_queue: queue.Queue = queue.Queue()
         self.auto_refresh = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="就绪")
 
@@ -388,10 +438,14 @@ class App(tk.Tk):
         self.secret_var = tk.StringVar()
 
         self._build()
+        self.admin_var.set(
+            "管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）"
+        )
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.after(80, self._poll_queue)
         self.after(100, self.refresh_all)
-        self.after(4000, self._auto_tick)
         self.after(1000, self._sync_routes_on_startup)
+        self.after(4000, self._auto_tick)
 
     # ---------- 界面搭建 ----------
 
@@ -647,154 +701,177 @@ class App(tk.Tk):
             self.destroy()
         return False
 
-    def _run_action(self, message: str, action, on_done=None) -> None:
-        self.busy = True
+    def _run_action(self, message: str, action, refresh_mode: str = "quick") -> None:
+        if self.operation_running:
+            messagebox.showinfo("请稍候", "已有一个操作正在进行，请等待它完成。")
+            return
+        self.operation_running = True
         self.status_var.set(message)
-        self.update_idletasks()
-        try:
-            action()
-            if on_done is not None:
-                on_done()
-            self.status_var.set("完成")
-        except Exception as exc:
-            self.status_var.set("操作失败")
-            messagebox.showerror("操作失败", str(exc))
-        finally:
-            self.busy = False
+
+        def worker() -> None:
+            try:
+                action()
+            except Exception as exc:
+                self.message_queue.put(("action_error", str(exc)))
+                return
+            self.message_queue.put(("action_done", refresh_mode))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ---------- 刷新 ----------
 
     def refresh_all(self) -> None:
-        if self.busy:
-            return
-        self.busy = True
-        try:
-            self.refresh_state()
-            self.refresh_peers()
-            self.refresh_exit_tab()
-            self.refresh_config_form()
-            self.refresh_logs()
-        finally:
-            self.busy = False
+        self.refresh_async("full")
 
-    def refresh_quick(self) -> None:
-        if self.busy:
+    def refresh_async(self, mode: str = "quick") -> None:
+        if self.refresh_in_flight:
+            if self.pending_refresh is None or mode == "full" or (
+                mode == "exit" and self.pending_refresh == "quick"
+            ):
+                self.pending_refresh = mode
             return
-        self.busy = True
-        try:
-            self.refresh_state()
-            self.refresh_peers()
-        finally:
-            self.busy = False
+        self.refresh_in_flight = True
+
+        def worker() -> None:
+            snapshot = gather_snapshot()
+            self.message_queue.put(("snapshot", (mode, snapshot)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _auto_tick(self) -> None:
-        if self.auto_refresh.get():
-            try:
-                self.refresh_quick()
-            except Exception as exc:
-                self.status_var.set(f"自动刷新失败：{exc}")
+        if self.auto_refresh.get() and not self.operation_running:
+            self.refresh_async("quick")
         self.after(5000, self._auto_tick)
 
     def _sync_routes_on_startup(self) -> None:
-        if not is_admin() or self.busy:
+        if not is_admin():
             return
-        try:
-            config = load_config()
-        except Exception as exc:
-            self.status_var.set(f"读取配置失败：{exc}")
-            return
-        exit_nodes = config.get("exit_nodes") or []
-        if exit_nodes and service_state() != "RUNNING":
-            self.status_var.set("服务未运行，跳过出口路由同步")
-            return
-        self.busy = True
-        try:
-            if exit_nodes:
-                adapter = wait_for_tun(timeout=15.0)
-                ensure_exit_routes(adapter["ifindex"])
-                self.status_var.set(f"已按配置应用出口路由：{exit_nodes[0]}")
-            else:
-                clear_exit_routes()
-        except Exception as exc:
-            self.status_var.set(f"同步出口路由失败：{exc}")
-        finally:
-            self.busy = False
-            self.refresh_state()
+        self.operation_running = True
 
-    def refresh_state(self) -> None:
-        try:
-            state = service_state()
-        except Exception as exc:
-            self.service_var.set(f"服务状态：{exc}")
-            self.node_var.set("节点：无法读取")
-            return
-        self.service_var.set(f"服务状态：{state}")
-        self.admin_var.set("管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）")
+        def worker() -> None:
+            try:
+                config = load_config()
+                exit_nodes = config.get("exit_nodes") or []
+                if exit_nodes and service_state() != "RUNNING":
+                    self.message_queue.put(("sync_done", "服务未运行，跳过出口路由同步"))
+                    return
+                if exit_nodes:
+                    adapter = wait_for_tun(timeout=15.0)
+                    ensure_exit_routes(adapter["ifindex"])
+                    self.message_queue.put(
+                        ("sync_done", f"已按配置应用出口路由：{exit_nodes[0]}")
+                    )
+                else:
+                    clear_exit_routes()
+                    self.message_queue.put(("sync_done", "出口路由与配置一致"))
+            except Exception as exc:
+                self.message_queue.put(("sync_done", f"同步出口路由失败：{exc}"))
 
-        try:
-            info = fetch_node_info()
-        except Exception as exc:
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_queue(self) -> None:
+        while True:
+            try:
+                kind, payload = self.message_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "snapshot":
+                mode, snapshot = payload
+                self.refresh_in_flight = False
+                self.apply_snapshot(snapshot, mode)
+                if self.pending_refresh is not None:
+                    pending, self.pending_refresh = self.pending_refresh, None
+                    self.refresh_async(pending)
+            elif kind == "logs":
+                self.apply_logs(payload)
+            elif kind == "ip":
+                self.apply_ip_result(payload)
+            elif kind == "sync_done":
+                self.operation_running = False
+                self.status_var.set(payload)
+                self.refresh_async("quick")
+            elif kind == "action_error":
+                self.operation_running = False
+                self.status_var.set("操作失败")
+                messagebox.showerror("操作失败", payload)
+            elif kind == "action_done":
+                self.operation_running = False
+                self.status_var.set("完成")
+                self.refresh_async(payload)
+        self.after(80, self._poll_queue)
+
+    def apply_snapshot(self, snap: dict, mode: str) -> None:
+        self.admin_var.set(
+            "管理员权限" if is_admin() else "普通权限（修改操作会请求管理员权限）"
+        )
+        service = snap.get("service")
+        if service is None:
+            self.service_var.set(f"服务状态：{snap.get('service_error', '')}")
+        else:
+            self.service_var.set(f"服务状态：{service}")
+
+        peers = snap.get("peers")
+        if peers is not None:
+            self.fill_peer_tree(peers)
+
+        info = snap.get("info")
+        if info is None:
+            self.node_info = None
             self.node_var.set("节点：服务未就绪")
             self.network_var.set("")
             self.version_var.set("")
             self.online_var.set("")
             self.exit_var.set("")
             self.local_exit_state_var.set("")
-            self.route_var.set(f"出口路由：{exc}")
-            return
-
-        self.node_info = info
-        effective = tomllib.loads(info["config"])
-        self.node_var.set(f"节点：{info['hostname']}（{info['ipv4_addr']}）")
-        identity = effective.get("network_identity", {})
-        self.network_var.set(f"网络名称：{identity.get('network_name', '')}")
-        self.version_var.set(f"EasyTier 版本：{info.get('version', '')}")
-
-        try:
-            peers = fetch_peers()
-            online = [p for p in peers if p.get("cost") != "Local"]
-            self.online_var.set(f"在线节点：{len(online)} 个（另含本机）")
-        except Exception as exc:
-            self.online_var.set(f"在线节点：读取失败（{exc}）")
-
-        exit_nodes = effective.get("exit_nodes") or []
-        if exit_nodes:
-            host = ""
-            try:
-                for peer in fetch_peers():
+            self.route_var.set(f"出口路由：读取失败（{snap.get('info_error', '')}）")
+        else:
+            self.node_info = info
+            self.node_var.set(f"节点：{info['hostname']}（{info['ipv4_addr']}）")
+            effective = tomllib.loads(info["config"])
+            identity = effective.get("network_identity", {})
+            self.network_var.set(f"网络名称：{identity.get('network_name', '')}")
+            self.version_var.set(f"EasyTier 版本：{info.get('version', '')}")
+            if peers is None:
+                self.online_var.set(f"在线节点：读取失败（{snap.get('peers_error', '')}）")
+            else:
+                online = [p for p in peers if p.get("cost") != "Local"]
+                self.online_var.set(f"在线节点：{len(online)} 个（另含本机）")
+            exit_nodes = effective.get("exit_nodes") or []
+            if exit_nodes:
+                host = ""
+                for peer in peers or []:
                     if peer.get("ipv4") == exit_nodes[0]:
                         host = peer.get("hostname", "")
                         break
-            except Exception:
-                host = ""
-            label = f"{exit_nodes[0]}"
-            if host:
-                label = f"{host}（{exit_nodes[0]}）"
-            self.exit_var.set(f"当前出口节点：{label}")
-        else:
-            self.exit_var.set("当前出口节点：未启用")
+                label = f"{host}（{exit_nodes[0]}）" if host else exit_nodes[0]
+                self.exit_var.set(f"当前出口节点：{label}")
+            else:
+                self.exit_var.set("当前出口节点：未启用")
+            local_exit_flag = bool(effective.get("flags", {}).get("enable_exit_node", False))
+            self.local_exit_state_var.set(
+                f"本机作为出口节点：{'是' if local_exit_flag else '否'}"
+            )
+            if snap.get("route_error"):
+                self.route_var.set(f"出口路由：读取失败（{snap['route_error']}）")
+            else:
+                self.adapter = snap.get("adapter")
+                self.route_var.set(
+                    f"出口路由：{describe_routes(snap.get('routes') or [], self.adapter)}"
+                )
 
-        local_exit_flag = bool(effective.get("flags", {}).get("enable_exit_node", False))
-        self.local_exit_state_var.set(
-            f"本机作为出口节点：{'是' if local_exit_flag else '否'}"
-        )
+        config = snap.get("config")
+        if config is not None and mode in ("exit", "full"):
+            self.apply_exit_config(config, peers, snap.get("task_exists", False))
+        if mode == "full":
+            if config is not None:
+                self.fill_config_form(config)
+            elif snap.get("config_error"):
+                self.status_var.set(f"读取配置失败：{snap['config_error']}")
+            self.refresh_logs()
 
-        try:
-            adapter = get_tun_adapter(effective)
-            self.adapter = adapter
-            routes = get_exit_routes()
-            self.route_var.set(f"出口路由：{describe_routes(routes, adapter)}")
-        except Exception as exc:
-            self.adapter = None
-            self.route_var.set(f"出口路由：读取失败（{exc}）")
-
-    def refresh_peers(self) -> None:
+    def fill_peer_tree(self, peers: list[dict]) -> None:
         for item in self.peer_tree.get_children():
             self.peer_tree.delete(item)
-        try:
-            peers = fetch_peers()
-        except Exception:
-            return
         for peer in peers:
             latency = str(peer.get("lat_ms", "-"))
             if latency not in ("-", ""):
@@ -813,20 +890,13 @@ class App(tk.Tk):
                 ),
             )
 
-    def refresh_exit_tab(self) -> None:
-        try:
-            config = load_config()
-        except Exception as exc:
-            self.exit_current_var.set(f"读取配置失败：{exc}")
-            return
+    def apply_exit_config(
+        self, config: dict, peers: list[dict] | None, task_exists: bool
+    ) -> None:
         exit_nodes = config.get("exit_nodes") or []
         current = exit_nodes[0] if exit_nodes else None
         options: dict[str, str | None] = {"不使用出口节点": None}
-        try:
-            peers = fetch_peers()
-        except Exception:
-            peers = []
-        for peer in peers:
+        for peer in peers or []:
             if peer.get("cost") == "Local" or not peer.get("ipv4"):
                 continue
             options[f"{peer['hostname']}（{peer['ipv4']}）"] = peer["ipv4"]
@@ -840,19 +910,13 @@ class App(tk.Tk):
                 selected = label
                 break
         self.exit_choice.set(selected)
-
         self.exit_current_var.set(
             "当前配置：未启用出口节点" if current is None else f"当前配置：exit_nodes = {current}"
         )
         self.local_exit.set(bool(config.get("flags", {}).get("enable_exit_node", False)))
-        self.auto_route_task.set(route_task_exists())
+        self.auto_route_task.set(task_exists)
 
-    def refresh_config_form(self) -> None:
-        try:
-            config = load_config()
-        except Exception as exc:
-            self.status_var.set(f"读取配置失败：{exc}")
-            return
+    def fill_config_form(self, config: dict) -> None:
         self.hostname_var.set(config.get("hostname", ""))
         self.ipv4_var.set(config.get("ipv4", ""))
         identity = config.get("network_identity", {})
@@ -864,23 +928,15 @@ class App(tk.Tk):
         self.listeners_text.insert("1.0", "\n".join(config.get("listeners", [])))
 
     def refresh_logs(self) -> None:
-        lines: list[str] = []
-        for name in ("easytier-svc.out.log", "easytier-svc.err.log"):
-            path = LOG_DIR / name
-            if not path.exists():
-                continue
-            try:
-                content = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError as exc:
-                lines.append(f"== {name} 读取失败：{exc}")
-                continue
-            lines.append(f"== {name} ==")
-            for line in content[-200:]:
-                lines.append(line if len(line) <= 800 else line[:800] + " …")
-            lines.append("")
+        def worker() -> None:
+            self.message_queue.put(("logs", collect_logs_text()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_logs(self, text: str) -> None:
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
-        self.log_text.insert("1.0", "\n".join(lines) if lines else "没有日志文件")
+        self.log_text.insert("1.0", text)
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
@@ -889,29 +945,32 @@ class App(tk.Tk):
     def on_start(self) -> None:
         if not self.require_admin():
             return
+
         def action() -> None:
             start_service()
             sync_exit_routes()
 
-        self._run_action("正在启动服务…", action, self.refresh_all)
+        self._run_action("正在启动服务…", action)
 
     def on_stop(self) -> None:
         if not self.require_admin():
             return
+
         def action() -> None:
             clear_exit_routes()
             stop_service()
 
-        self._run_action("正在停止服务…", action, self.refresh_all)
+        self._run_action("正在停止服务…", action)
 
     def on_restart(self) -> None:
         if not self.require_admin():
             return
+
         def action() -> None:
             restart_service()
             sync_exit_routes()
 
-        self._run_action("正在重启服务…", action, self.refresh_all)
+        self._run_action("正在重启服务…", action)
 
     # ---------- 出口节点 ----------
 
@@ -954,7 +1013,7 @@ class App(tk.Tk):
             else:
                 delete_route_task()
 
-        self._run_action("正在应用出口节点设置…", action, self.refresh_all)
+        self._run_action("正在应用出口节点设置…", action, "exit")
 
     def apply_local_exit_setting(self) -> None:
         if not self.require_admin():
@@ -978,7 +1037,7 @@ class App(tk.Tk):
             restart_service()
             sync_exit_routes()
 
-        self._run_action("正在应用本机出口设置…", action, self.refresh_all)
+        self._run_action("正在应用本机出口设置…", action, "exit")
 
     # ---------- 配置保存 ----------
 
@@ -1033,7 +1092,7 @@ class App(tk.Tk):
             restart_service()
             sync_exit_routes()
 
-        self._run_action("正在保存配置并重启服务…", action, self.refresh_all)
+        self._run_action("正在保存配置并重启服务…", action, "full")
 
     # ---------- 出口检测 ----------
 
@@ -1047,19 +1106,14 @@ class App(tk.Tk):
                     text = response.read().decode("utf-8", errors="replace").strip()
                 if not text:
                     raise RuntimeError("检测服务返回空内容")
-                self.ip_queue.put((text.split()[0], None))
+                self.message_queue.put(("ip", (text.split()[0], None)))
             except Exception as exc:
-                self.ip_queue.put((None, str(exc)))
+                self.message_queue.put(("ip", (None, str(exc))))
 
         threading.Thread(target=worker, daemon=True).start()
-        self.after(200, self._poll_ip_queue)
 
-    def _poll_ip_queue(self) -> None:
-        try:
-            ip, error = self.ip_queue.get_nowait()
-        except queue.Empty:
-            self.after(200, self._poll_ip_queue)
-            return
+    def apply_ip_result(self, payload) -> None:
+        ip, error = payload
         self.ip_button.configure(state="normal")
         if error is not None:
             self.ip_result_var.set(f"检测失败：{error}")
